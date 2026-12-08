@@ -1,0 +1,35 @@
+{
+  "name": "blog-manager",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vite --host 127.0.0.1",
+    "build": "tsc --noEmit && vite build",
+    "test": "vitest run",
+    "tauri": "tauri"
+  },
+  "dependencies": {
+    "@fontsource-variable/instrument-sans": "^5",
+    "@radix-ui/react-dialog": "^1.1.15",
+    "@tauri-apps/api": "2.11.1",
+    "@tauri-apps/plugin-dialog": "2.7.3",
+    "lucide-react": "^0.577.0",
+    "react": "^19",
+    "react-diff-view": "^3",
+    "react-dom": "^19",
+    "yaml": "^2"
+  },
+  "devDependencies": {
+    "@tailwindcss/vite": "^4",
+    "@tauri-apps/cli": "^2",
+    "@types/node": "^24.19.4",
+    "@types/react": "^19",
+    "@types/react-dom": "^19",
+    "@vitejs/plugin-react": "^5",
+    "tailwindcss": "^4",
+    "typescript": "~5.9.3",
+    "vite": "^7",
+    "vitest": "^5.1.2"
+  }
+}

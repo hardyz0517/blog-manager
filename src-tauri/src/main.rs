@@ -1,0 +1,16 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod commands;
+mod config;
+mod content;
+mod environment;
+mod git;
+mod preview;
+mod process;
+
+fn main() {
+    commands::run();
+}
+
+#[cfg(test)]
+mod tests;

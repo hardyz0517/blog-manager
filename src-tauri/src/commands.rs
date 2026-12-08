@@ -1,0 +1,703 @@
+use crate::{
+    config::{self, Kind, Profile, Proxy, Repository, Settings, Theme},
+    content, environment, git,
+    preview::{self, Preview},
+    process::{self, AppError, Result},
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::{
+    collections::BTreeMap,
+    fs,
+    path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex, MutexGuard,
+    },
+};
+use tauri::{AppHandle, Emitter, Manager, RunEvent, State};
+
+struct Context {
+    data: PathBuf,
+    tools: PathBuf,
+    settings: Mutex<Settings>,
+    repository_write: Mutex<()>,
+    jobs: Mutex<BTreeMap<String, Arc<AtomicBool>>>,
+    preview: Preview,
+}
+
+impl Context {
+    fn new(data: PathBuf, tools: PathBuf) -> Result<Self> {
+        fs::create_dir_all(&data)?;
+        Ok(Self {
+            settings: Mutex::new(config::read_settings(&data.join("settings.json"))?),
+            data,
+            tools,
+            jobs: Mutex::default(),
+            repository_write: Mutex::default(),
+            preview: Preview::default(),
+        })
+    }
+    fn save(&self, change: impl FnOnce(&mut Settings) -> Result<()>) -> Result<Settings> {
+        let mut current = process::lock(&self.settings)?;
+        let mut updated = current.clone();
+        change(&mut updated)?;
+        config::write_settings(&self.data.join("settings.json"), &updated)?;
+        *current = updated.clone();
+        Ok(updated)
+    }
+    fn record(&self, expected: &Path, change: impl FnOnce(&mut Repository)) -> Result<()> {
+        self.save(|settings| {
+            let repo = settings
+                .repositories
+                .iter_mut()
+                .find(|r| r.root == expected)
+                .ok_or_else(|| AppError::new("repository", "仓库已解绑"))?;
+            change(repo);
+            Ok(())
+        })
+        .map(|_| ())
+    }
+    fn workspace(&self, expected: &Path) -> Result<(Repository, Profile)> {
+        let repo = process::lock(&self.settings)?
+            .repositories
+            .iter()
+            .find(|r| r.root == expected)
+            .cloned()
+            .ok_or_else(|| AppError::new("repository", "该仓库尚未绑定，请前往设置"))?;
+        if repo.root.canonicalize()? != repo.root {
+            return Err(AppError::new("repository", "仓库根目录已变更，请重新绑定"));
+        }
+        let profile = Profile::load(&repo.root)?;
+        Ok((repo, profile))
+    }
+    fn bind(&self, path: &Path) -> Result<Settings> {
+        let root = git::root(&self.tools, path)?;
+        let name = root
+            .file_name()
+            .ok_or_else(|| AppError::input("无法识别仓库名称"))?
+            .to_string_lossy()
+            .into_owned();
+        self.save(|settings| {
+            if !settings.repositories.iter().any(|r| r.root == root) {
+                settings.repositories.push(Repository {
+                    root: root.clone(),
+                    name,
+                    fetched: None,
+                    published: None,
+                    categories: BTreeMap::new(),
+                });
+            }
+            settings.active = Some(root);
+            Ok(())
+        })
+    }
+    fn reserve(&self, name: &str) -> Result<Job<'_>> {
+        let mut jobs = process::lock(&self.jobs)?;
+        if jobs.contains_key(name) {
+            return Err(AppError::new("busy", "相同任务正在进行"));
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        jobs.insert(name.into(), Arc::clone(&cancel));
+        Ok(Job {
+            tasks: &self.jobs,
+            name: name.into(),
+            cancel,
+        })
+    }
+    fn writing(&self) -> Result<MutexGuard<'_, ()>> {
+        self.repository_write
+            .try_lock()
+            .map_err(|_| AppError::new("busy", "另一个仓库写入任务正在执行，请稍后重试"))
+    }
+}
+
+struct Job<'a> {
+    name: String,
+    tasks: &'a Mutex<BTreeMap<String, Arc<AtomicBool>>>,
+    cancel: Arc<AtomicBool>,
+}
+impl Drop for Job<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut jobs) = self.tasks.lock() {
+            jobs.remove(&self.name);
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(
+    tag = "action",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+enum Request {
+    Settings,
+    Preferences {
+        theme: Theme,
+        proxy: Proxy,
+        editor: String,
+    },
+    Bind {
+        path: PathBuf,
+    },
+    Activate {
+        root: PathBuf,
+    },
+    Unbind {
+        root: PathBuf,
+    },
+    Clone {
+        remote: String,
+        path: PathBuf,
+    },
+    Tools,
+    Install {
+        name: String,
+        root: Option<PathBuf>,
+    },
+    Cancel {
+        job: String,
+    },
+    Auth,
+    Login,
+    Logout,
+    Diagnose,
+    OpenUrl {
+        url: String,
+    },
+    PreviewSnapshot,
+    PreviewStop,
+    Repository {
+        root: PathBuf,
+        operation: RepoRequest,
+    },
+}
+
+#[derive(Deserialize)]
+#[serde(
+    tag = "action",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+enum RepoRequest {
+    Profile,
+    Status,
+    Fetch,
+    Pull,
+    Push,
+    Review,
+    Commit {
+        review: git::Review,
+        message: String,
+    },
+    Stage {
+        paths: Vec<String>,
+        staged: bool,
+    },
+    Diff {
+        path: String,
+        old_path: Option<String>,
+        layer: git::Layer,
+        commit: Option<String>,
+        review: Option<git::Review>,
+    },
+    History,
+    CommitFiles {
+        hash: String,
+    },
+    Identity,
+    SetIdentity {
+        name: String,
+        email: String,
+    },
+    Catalog {
+        kind: Kind,
+    },
+    Create {
+        input: content::NewContent,
+    },
+    CreateCategory {
+        kind: Kind,
+        name: String,
+    },
+    Metadata {
+        path: String,
+    },
+    SaveMetadata {
+        path: String,
+        revision: String,
+        yaml: String,
+    },
+    Remove {
+        path: String,
+        revision: String,
+    },
+    ImportImage {
+        kind: Kind,
+        source: PathBuf,
+    },
+    OpenEditor {
+        path: Option<String>,
+    },
+    Reveal {
+        path: Option<String>,
+    },
+    Deployment {
+        sha: Option<String>,
+    },
+    PreviewInfo,
+    PreviewInstall,
+    PreviewStart,
+}
+
+fn encode(value: impl Serialize) -> Result<Value> {
+    Ok(serde_json::to_value(value)?)
+}
+
+#[tauri::command]
+async fn api(request: Request, state: State<'_, Arc<Context>>, app: AppHandle) -> Result<Value> {
+    let ctx = Arc::clone(&state);
+    tauri::async_runtime::spawn_blocking(move || execute(&ctx, request, &app))
+        .await
+        .map_err(|error| AppError::new("worker", error.to_string()))?
+}
+
+fn execute(ctx: &Context, request: Request, app: &AppHandle) -> Result<Value> {
+    let proxy = || -> Result<Proxy> { Ok(process::lock(&ctx.settings)?.proxy.clone()) };
+    let send = |event: environment::Progress| {
+        let _ = app.emit("operation-progress", event);
+    };
+    match request {
+        Request::Settings => encode(process::lock(&ctx.settings)?.clone()),
+        Request::Preferences {
+            theme,
+            proxy,
+            editor,
+        } => {
+            process::proxy_url(&proxy, "git")?;
+            if !editor.is_empty() {
+                check_editor(Path::new(&editor))?;
+            }
+            encode(ctx.save(|settings| {
+                settings.theme = theme;
+                settings.proxy = proxy;
+                settings.editor = editor;
+                Ok(())
+            })?)
+        }
+        Request::Bind { path } => {
+            if !path.is_absolute() {
+                return Err(AppError::input("请选择本机仓库路径"));
+            }
+            encode(ctx.bind(&path)?)
+        }
+        Request::Activate { root } => encode(ctx.save(|settings| {
+            if !settings.repositories.iter().any(|repo| repo.root == root) {
+                return Err(AppError::input("仓库尚未绑定"));
+            }
+            if settings.active.as_ref() != Some(&root) && ctx.preview.busy()? {
+                return Err(AppError::new("busy", "切换仓库前请先停止预览或依赖安装"));
+            }
+            settings.active = Some(root);
+            Ok(())
+        })?),
+        Request::Unbind { root } => encode(ctx.save(|settings| {
+            if settings.active.as_ref() == Some(&root) && ctx.preview.busy()? {
+                return Err(AppError::new("busy", "请先停止预览或依赖安装"));
+            }
+            settings.repositories.retain(|repo| repo.root != root);
+            if settings.active.as_ref() == Some(&root) {
+                settings.active = settings.repositories.first().map(|repo| repo.root.clone());
+            }
+            Ok(())
+        })?),
+        Request::Clone { remote, path } => {
+            let _write = ctx.writing()?;
+            git::check_remote(&remote)?;
+            if !path.is_absolute() {
+                return Err(AppError::input("请选择克隆保存位置"));
+            }
+            if path.exists() && (!path.is_dir() || path.read_dir()?.next().is_some()) {
+                return Err(AppError::input("克隆目标必须为空目录"));
+            }
+            if ctx.preview.busy()? {
+                return Err(AppError::new("busy", "克隆前请先停止预览或依赖安装"));
+            }
+            let parent = path
+                .parent()
+                .filter(|p| p.is_dir())
+                .ok_or_else(|| AppError::input("克隆目标的父目录不存在"))?;
+            let name = path
+                .file_name()
+                .and_then(|p| p.to_str())
+                .ok_or_else(|| AppError::input("无效的目标文件夹名称"))?;
+            config::file_component(name)?;
+            process::git(
+                &ctx.tools,
+                parent,
+                ["clone", "--no-recurse-submodules", "--", &remote, name],
+                Some(&proxy()?),
+            )?;
+            encode(ctx.bind(&path)?)
+        }
+        Request::Tools => encode(environment::detect(&ctx.tools, &ctx.data)),
+        Request::Install { name, root } => {
+            let job = ctx.reserve(&name)?;
+            let requirement = if name == "node" {
+                root.as_ref()
+                    .map(|root| {
+                        let (repo, profile) = ctx.workspace(root)?;
+                        let (project, _) =
+                            preview::Project::load(&repo.root, &ctx.tools, &ctx.data, &profile)?;
+                        Ok::<_, AppError>(project.requirement().to_owned())
+                    })
+                    .transpose()?
+            } else {
+                None
+            };
+            environment::install(
+                &ctx.tools,
+                &name,
+                &proxy()?,
+                requirement.as_deref(),
+                send,
+                &job.cancel,
+            )?;
+            encode(environment::detect(&ctx.tools, &ctx.data))
+        }
+        Request::Cancel { job } => {
+            if let Some(cancel) = process::lock(&ctx.jobs)?.get(&job) {
+                cancel.store(true, Ordering::Relaxed);
+            }
+            Ok(Value::Null)
+        }
+        Request::Auth => encode(environment::auth(&ctx.tools, &ctx.data, &proxy()?)),
+        Request::Login => {
+            let job = ctx.reserve("auth")?;
+            encode(environment::login(
+                &ctx.tools,
+                &ctx.data,
+                &proxy()?,
+                send,
+                &job.cancel,
+            )?)
+        }
+        Request::Logout => {
+            let _job = ctx.reserve("auth")?;
+            environment::logout(&ctx.tools, &ctx.data)?;
+            Ok(Value::Null)
+        }
+        Request::Diagnose => encode(environment::diagnostics(&ctx.tools, &ctx.data, &proxy()?)),
+        Request::OpenUrl { url } => {
+            let url = url::Url::parse(&url).map_err(|_| AppError::input("无效网页地址"))?;
+            if !matches!(url.scheme(), "http" | "https")
+                || url.host().is_none()
+                || !url.username().is_empty()
+                || url.password().is_some()
+            {
+                return Err(AppError::input("仅支持 HTTP 和 HTTPS 网页地址"));
+            }
+            open::that_detached(url.as_str())?;
+            Ok(Value::Null)
+        }
+        Request::PreviewSnapshot => encode(ctx.preview.snapshot()?),
+        Request::PreviewStop => {
+            ctx.preview.stop();
+            Ok(Value::Null)
+        }
+        Request::Repository { root, operation } => repository(ctx, &root, operation, send),
+    }
+}
+
+fn repository(
+    ctx: &Context,
+    root: &Path,
+    op: RepoRequest,
+    send: impl Fn(environment::Progress),
+) -> Result<Value> {
+    let (stored, profile) = ctx.workspace(root)?;
+    let repo = git::Repo {
+        tools: &ctx.tools,
+        root: &stored.root,
+    };
+    let settings = process::lock(&ctx.settings)?.clone();
+    let proxy = &settings.proxy;
+    let current_tip = stored
+        .fetched
+        .as_ref()
+        .filter(|f| f.remote == profile.remote)
+        .and_then(|f| f.tips.get(&profile.branch))
+        .map(String::as_str);
+    let sync_step = |stage, detail: &str| {
+        send(environment::Progress {
+            job: "git".into(),
+            stage,
+            received: 0,
+            total: None,
+            detail: detail.into(),
+        })
+    };
+    match op {
+        RepoRequest::Profile => encode(&profile),
+        RepoRequest::Status => encode(repo.status(&profile, stored.fetched.as_ref())?),
+        RepoRequest::Fetch | RepoRequest::Pull | RepoRequest::Push => {
+            let _write = ctx.writing()?;
+            sync_step("fetch", "正在获取远端状态");
+            let fetched = repo.fetch(&profile, proxy)?;
+            ctx.record(root, |r| r.fetched = Some(fetched.clone()))?;
+            match op {
+                RepoRequest::Pull => {
+                    sync_step("pull", "正在执行快进拉取");
+                    repo.fast_forward(&profile, &fetched)?;
+                }
+                RepoRequest::Push => {
+                    sync_step("push", "正在推送已提交内容");
+                    let hash = repo.push(&profile, proxy, &fetched)?;
+                    ctx.record(root, |r| r.published = Some(hash.clone()))?;
+                    return Ok(json!({"sha": hash}));
+                }
+                _ => {}
+            }
+            encode(repo.status(&profile, Some(&fetched))?)
+        }
+        RepoRequest::Review => {
+            let _write = ctx.writing()?;
+            encode(repo.review_files(&profile)?)
+        }
+        RepoRequest::Commit { review, message } => {
+            let _write = ctx.writing()?;
+            encode(repo.commit(&profile, &review, &message)?)
+        }
+        RepoRequest::Stage { paths, staged } => {
+            let _write = ctx.writing()?;
+            repo.stage(&paths, staged)?;
+            encode(repo.status(&profile, stored.fetched.as_ref())?)
+        }
+        RepoRequest::Diff {
+            path,
+            old_path,
+            layer,
+            commit,
+            review,
+        } => encode(repo.diff(
+            &path,
+            old_path.as_deref(),
+            layer,
+            commit.as_deref(),
+            review.as_ref(),
+        )?),
+        RepoRequest::History => encode(
+            repo.history(
+                current_tip,
+                stored
+                    .fetched
+                    .as_ref()
+                    .is_some_and(|record| record.remote == profile.remote),
+            )?,
+        ),
+        RepoRequest::CommitFiles { hash } => encode(repo.commit_files(&hash)?),
+        RepoRequest::Identity => encode(repo.identity()),
+        RepoRequest::SetIdentity { name, email } => {
+            let _write = ctx.writing()?;
+            repo.set_identity(&name, &email)?;
+            Ok(Value::Null)
+        }
+        RepoRequest::Catalog { kind } => encode(content::catalog(
+            root,
+            &profile,
+            kind,
+            stored.categories.get(kind.label()).cloned(),
+        )?),
+        RepoRequest::Create { input } => {
+            let _write = ctx.writing()?;
+            let name = content::create(root, &profile, &input)?;
+            ctx.record(root, |r| {
+                r.categories
+                    .insert(input.kind.label().into(), input.category.clone());
+            })?;
+            encode(name)
+        }
+        RepoRequest::CreateCategory { kind, name } => {
+            let _write = ctx.writing()?;
+            content::category(root, &profile, kind, &name)?;
+            Ok(Value::Null)
+        }
+        RepoRequest::Metadata { path } => encode(content::metadata(root, &profile, &path)?),
+        RepoRequest::SaveMetadata {
+            path,
+            revision,
+            yaml,
+        } => {
+            let _write = ctx.writing()?;
+            content::save_metadata(root, &profile, &path, &revision, &yaml)?;
+            encode(content::metadata(root, &profile, &path)?)
+        }
+        RepoRequest::Remove { path, revision } => {
+            let _write = ctx.writing()?;
+            content::remove(root, &profile, &path, &revision)?;
+            Ok(Value::Null)
+        }
+        RepoRequest::ImportImage { kind, source } => {
+            let _write = ctx.writing()?;
+            encode(content::import_image(root, &profile, kind, &source)?)
+        }
+        RepoRequest::OpenEditor { path } => {
+            let target = path
+                .as_deref()
+                .map(|p| config::confined(root, p))
+                .transpose()?
+                .unwrap_or_else(|| root.to_path_buf());
+            if !target.exists() {
+                return Err(AppError::input("文件已移动或删除"));
+            }
+            let editor = if settings.editor.is_empty() {
+                vscode()?
+            } else {
+                PathBuf::from(&settings.editor)
+            };
+            check_editor(&editor)?;
+            process::command(&editor, root)
+                .arg(config::display(&target))
+                .spawn()?;
+            Ok(Value::Null)
+        }
+        RepoRequest::Reveal { path } => {
+            let target = path
+                .as_deref()
+                .map(|p| config::confined(root, p))
+                .transpose()?
+                .unwrap_or_else(|| root.to_path_buf());
+            if !target.exists() {
+                return Err(AppError::input("文件已移动或删除"));
+            }
+            if target.is_dir() {
+                open::that_detached(config::display(&target))?;
+            } else {
+                let explorer = PathBuf::from(
+                    std::env::var_os("WINDIR").unwrap_or_else(|| "C:\\Windows".into()),
+                )
+                .join("explorer.exe");
+                process::command(&explorer, root)
+                    .arg(format!("/select,{}", config::display(&target)))
+                    .spawn()?;
+            }
+            Ok(Value::Null)
+        }
+        RepoRequest::Deployment { sha } => {
+            let remote = repo
+                .remote_url(&profile.remote)
+                .ok_or_else(|| AppError::input("没有配置 GitHub 发布远端"))?;
+            let sha = sha
+                .as_deref()
+                .or(stored.published.as_deref())
+                .or(current_tip);
+            if let Some(sha) = sha {
+                encode(environment::deployment(
+                    &ctx.tools,
+                    root,
+                    proxy,
+                    &remote,
+                    &profile.branch,
+                    &profile.workflow,
+                    sha,
+                )?)
+            } else {
+                Ok(Value::Null)
+            }
+        }
+        RepoRequest::PreviewInfo | RepoRequest::PreviewStart | RepoRequest::PreviewInstall => {
+            if settings.active.as_deref() != Some(root) {
+                return Err(AppError::input("请先切换到该仓库"));
+            }
+            let (project, info) = preview::Project::load(root, &ctx.tools, &ctx.data, &profile)?;
+            match op {
+                RepoRequest::PreviewInfo => encode(info),
+                _ => encode(ctx.preview.start(
+                    project,
+                    proxy,
+                    matches!(op, RepoRequest::PreviewInstall),
+                )?),
+            }
+        }
+    }
+}
+
+fn check_editor(path: &Path) -> Result<()> {
+    if !path.is_absolute()
+        || !path.is_file()
+        || !path
+            .extension()
+            .and_then(|v| v.to_str())
+            .is_some_and(|v| v.eq_ignore_ascii_case("exe"))
+    {
+        return Err(AppError::input("请选择外部编辑器的 .exe 文件"));
+    }
+    Ok(())
+}
+
+fn vscode() -> Result<PathBuf> {
+    let paths = std::env::var_os("PATH").unwrap_or_default();
+    for path in std::env::split_paths(&paths).filter(|p| p.is_absolute()) {
+        for candidate in [
+            path.join("Code.exe"),
+            path.parent().unwrap_or(&path).join("Code.exe"),
+        ] {
+            if candidate.is_file() {
+                return Ok(candidate);
+            }
+        }
+    }
+    for key in ["LOCALAPPDATA", "ProgramFiles", "ProgramFiles(x86)"] {
+        if let Some(base) = std::env::var_os(key) {
+            for sub in [
+                "Programs/Microsoft VS Code/Code.exe",
+                "Microsoft VS Code/Code.exe",
+            ] {
+                let path = PathBuf::from(&base).join(sub);
+                if path.is_file() {
+                    return Ok(path);
+                }
+            }
+        }
+    }
+    Err(AppError::new(
+        "editor",
+        "未找到 VS Code。请在设置中选择编辑器",
+    ))
+}
+
+fn data_locations(app: &AppHandle) -> Result<(PathBuf, PathBuf)> {
+    let exe = std::env::current_exe()?;
+    if let Some(folder) = exe.parent() {
+        if folder.join("portable.flag").is_file() {
+            let data = folder.join("BlogManager-data");
+            return Ok((data.clone(), data.join("tools")));
+        }
+    }
+    let data = app
+        .path()
+        .app_local_data_dir()
+        .map_err(|e| AppError::new("path", e.to_string()))?;
+    Ok((data.clone(), data.join("tools")))
+}
+
+pub fn run() {
+    let app = tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .setup(|app| {
+            let (data, tools) = data_locations(app.handle())?;
+            app.manage(Arc::new(Context::new(data, tools)?));
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![api])
+        .build(tauri::generate_context!())
+        .expect("BlogManager failed to initialize");
+    app.run(|app, event| {
+        if matches!(event, RunEvent::Exit) {
+            if let Some(state) = app.try_state::<Arc<Context>>() {
+                state.preview.stop();
+            }
+        }
+    });
+}

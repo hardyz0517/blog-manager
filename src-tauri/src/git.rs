@@ -1,0 +1,855 @@
+use crate::{
+    config::{self, FetchRecord, Profile, Proxy},
+    process::{self, git, text, AppError, Result},
+};
+use base64::{engine::general_purpose::STANDARD, Engine};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::BTreeMap,
+    fs,
+    path::{Path, PathBuf},
+};
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Change {
+    path: String,
+    old_path: Option<String>,
+    index: char,
+    worktree: char,
+    conflict: bool,
+    staged: Option<Stats>,
+    unstaged: Option<Stats>,
+}
+#[derive(Clone, Serialize)]
+pub struct Stats {
+    added: Option<u64>,
+    deleted: Option<u64>,
+}
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Status {
+    branch: String,
+    head: Option<String>,
+    upstream: Option<String>,
+    remote_url: Option<String>,
+    publish_branch: String,
+    ahead: Option<u64>,
+    behind: Option<u64>,
+    last_fetch: Option<String>,
+    operation: Option<String>,
+    changes: Vec<Change>,
+}
+#[derive(Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct Review {
+    branch: String,
+    head: Option<String>,
+    tree: String,
+}
+#[derive(Serialize)]
+pub struct ReviewFiles {
+    review: Review,
+    files: Vec<Change>,
+}
+#[derive(Serialize)]
+pub struct Patch {
+    text: String,
+    notice: Option<&'static str>,
+    before: Option<String>,
+    after: Option<String>,
+}
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Layer {
+    Index,
+    Worktree,
+    Untracked,
+}
+#[derive(Clone, Serialize)]
+pub struct Commit {
+    hash: String,
+    author: String,
+    date: String,
+    subject: String,
+}
+#[derive(Serialize)]
+pub struct History {
+    local: Vec<Commit>,
+    outgoing: Vec<Commit>,
+    incoming: Vec<Commit>,
+}
+
+pub struct Repo<'a> {
+    pub root: &'a Path,
+    pub tools: &'a Path,
+}
+
+impl Repo<'_> {
+    pub fn run(&self, args: &[&str]) -> Result<String> {
+        Ok(text(self.bytes(args)?))
+    }
+    fn bytes(&self, args: &[&str]) -> Result<Vec<u8>> {
+        git(self.tools, self.root, args, None)
+    }
+    pub fn network(&self, args: &[&str], proxy: &Proxy) -> Result<String> {
+        Ok(text(git(self.tools, self.root, args, Some(proxy))?))
+    }
+
+    fn head(&self) -> Option<String> {
+        self.run(&["rev-parse", "--verify", "HEAD"]).ok()
+    }
+    fn branch_ref(&self) -> Result<String> {
+        self.run(&["symbolic-ref", "-q", "HEAD"])
+    }
+    fn git_path(&self, name: &str) -> Result<PathBuf> {
+        Ok(PathBuf::from(self.run(&[
+            "rev-parse",
+            "--path-format=absolute",
+            "--git-path",
+            name,
+        ])?))
+    }
+    fn operation(&self) -> Option<String> {
+        [
+            ("MERGE_HEAD", "合并"),
+            ("rebase-merge", "变基"),
+            ("rebase-apply", "变基 / am"),
+            ("CHERRY_PICK_HEAD", "Cherry-pick"),
+            ("REVERT_HEAD", "Revert"),
+            ("sequencer", "Git 序列操作"),
+            ("BISECT_START", "Bisect"),
+        ]
+        .into_iter()
+        .find(|(name, _)| self.git_path(name).is_ok_and(|path| path.exists()))
+        .map(|(_, label)| label.into())
+    }
+    fn ready(&self) -> Result<()> {
+        if let Some(op) = self.operation() {
+            return Err(AppError::new(
+                "gitOperation",
+                format!("仓库正在进行{op}，请先在 Git 中处理"),
+            ));
+        }
+        if !self.bytes(&["ls-files", "--unmerged", "-z"])?.is_empty() {
+            return Err(AppError::new(
+                "conflict",
+                "暂存区存在合并冲突，请先解决冲突",
+            ));
+        }
+        Ok(())
+    }
+    pub fn remote_url(&self, remote: &str) -> Option<String> {
+        self.run(&["remote", "get-url", "--", remote])
+            .ok()
+            .map(|url| match url::Url::parse(&url) {
+                Ok(mut parsed) if matches!(parsed.scheme(), "http" | "https") => {
+                    let _ = parsed.set_username("");
+                    let _ = parsed.set_password(None);
+                    parsed.set_query(None);
+                    parsed.set_fragment(None);
+                    parsed.into()
+                }
+                _ => url,
+            })
+    }
+
+    pub fn status(&self, profile: &Profile, fetched: Option<&FetchRecord>) -> Result<Status> {
+        let raw = self.bytes(&[
+            "status",
+            "--porcelain=v2",
+            "-z",
+            "--branch",
+            "--untracked-files=all",
+        ])?;
+        let mut changes = parse_status(&raw);
+        let staged = numstat(&self.bytes(&[
+            "diff",
+            "--cached",
+            "--numstat",
+            "-z",
+            "-M",
+            "--no-ext-diff",
+            "--no-textconv",
+        ])?);
+        let unstaged = numstat(&self.bytes(&[
+            "diff",
+            "--numstat",
+            "-z",
+            "-M",
+            "--no-ext-diff",
+            "--no-textconv",
+        ])?);
+        for change in &mut changes {
+            change.staged = staged.get(&change.path).cloned();
+            change.unstaged = unstaged.get(&change.path).cloned();
+        }
+        let local = self.branch_ref().ok();
+        let branch = local
+            .as_deref()
+            .and_then(|v| v.strip_prefix("refs/heads/"))
+            .unwrap_or("游离 HEAD")
+            .to_owned();
+        let upstream = self
+            .run(&[
+                "rev-parse",
+                "--abbrev-ref",
+                "--symbolic-full-name",
+                "@{upstream}",
+            ])
+            .ok();
+        let head = self.head();
+        let record = fetched.filter(|record| record.remote == profile.remote);
+        let tip = record.and_then(|record| record.tips.get(&profile.branch));
+        let (ahead, behind) = match (head.as_deref(), tip) {
+            (Some(head), Some(tip)) => {
+                let counts = self.run(&[
+                    "rev-list",
+                    "--left-right",
+                    "--count",
+                    &format!("{head}...{tip}"),
+                ])?;
+                let mut fields = counts
+                    .split_whitespace()
+                    .map(|value| value.parse::<u64>().ok());
+                (fields.next().flatten(), fields.next().flatten())
+            }
+            (Some(_), None) if record.is_some() => (
+                Some(
+                    self.run(&["rev-list", "--count", "HEAD"])?
+                        .parse()
+                        .unwrap_or_default(),
+                ),
+                Some(0),
+            ),
+            (None, Some(tip)) => (
+                Some(0),
+                self.run(&["rev-list", "--count", tip])?.parse().ok(),
+            ),
+            (None, None) if record.is_some() => (Some(0), Some(0)),
+            _ => (None, None),
+        };
+        Ok(Status {
+            branch,
+            head,
+            upstream,
+            remote_url: self.remote_url(&profile.remote),
+            publish_branch: format!("{}/{}", profile.remote, profile.branch),
+            ahead,
+            behind,
+            last_fetch: record.map(|record| record.timestamp.clone()),
+            operation: self.operation(),
+            changes,
+        })
+    }
+
+    pub fn fetch(&self, profile: &Profile, proxy: &Proxy) -> Result<FetchRecord> {
+        let prefix = format!("refs/remotes/{}/", profile.remote);
+        self.network(
+            &[
+                "fetch",
+                "--prune",
+                "--no-tags",
+                "--",
+                &profile.remote,
+                &format!("+refs/heads/*:{prefix}*"),
+            ],
+            proxy,
+        )?;
+        let refs = self.run(&[
+            "for-each-ref",
+            "--format=%(refname)%09%(objectname)%09%(symref)",
+            &prefix,
+        ])?;
+        let tips = refs
+            .lines()
+            .filter_map(|line| {
+                let mut parts = line.split('\t');
+                let branch = parts.next()?.strip_prefix(&prefix)?;
+                let sha = parts.next()?;
+                if parts.next().is_some_and(|value| !value.is_empty()) {
+                    return None;
+                }
+                Some((branch.into(), sha.into()))
+            })
+            .collect();
+        Ok(FetchRecord {
+            timestamp: chrono::Utc::now().to_rfc3339(),
+            remote: profile.remote.clone(),
+            tips,
+        })
+    }
+
+    fn publish_branch(&self, profile: &Profile) -> Result<String> {
+        let expected = format!("refs/heads/{}", profile.branch);
+        self.run(&["check-ref-format", &expected])?;
+        if self.branch_ref()? != expected {
+            return Err(AppError::new(
+                "branch",
+                format!("请切换到发布分支 {}", profile.branch),
+            ));
+        }
+        Ok(expected)
+    }
+
+    pub fn fast_forward(&self, profile: &Profile, fetched: &FetchRecord) -> Result<()> {
+        self.ready()?;
+        self.publish_branch(profile)?;
+        let tip = fetched
+            .tips
+            .get(&profile.branch)
+            .ok_or_else(|| AppError::new("branch", "远端发布分支尚不存在"))?;
+        self.run(&["merge", "--ff-only", "--no-edit", tip])?;
+        Ok(())
+    }
+
+    pub fn push(&self, profile: &Profile, proxy: &Proxy, fetched: &FetchRecord) -> Result<String> {
+        self.ready()?;
+        let destination = self.publish_branch(profile)?;
+        let head = self
+            .head()
+            .ok_or_else(|| AppError::new("git", "当前分支还没有提交"))?;
+        if let Some(tip) = fetched.tips.get(&profile.branch) {
+            self.run(&["merge-base", "--is-ancestor", tip, &head])
+                .map_err(|_| {
+                    AppError::new(
+                        "behind",
+                        "远端有尚未同步的提交。请先快进拉取，或在外部 Git 客户端处理分叉",
+                    )
+                })?;
+        }
+        self.network(
+            &[
+                "push",
+                "--porcelain",
+                "--",
+                &profile.remote,
+                &format!("{head}:{destination}"),
+            ],
+            proxy,
+        )?;
+        // Configure tracking only when absent. Preserve any tracking already set.
+        if self.run(&["rev-parse", "--verify", "@{upstream}"]).is_err() {
+            let _ = self.run(&[
+                "branch",
+                "--set-upstream-to",
+                &format!("{}/{}", profile.remote, profile.branch),
+                "--",
+                &profile.branch,
+            ]);
+        }
+        Ok(head)
+    }
+
+    pub fn stage(&self, paths: &[String], staged: bool) -> Result<()> {
+        self.ready()?;
+        if paths.is_empty() {
+            return Err(AppError::input("请选择文件"));
+        }
+        for path in paths {
+            config::file_component(path.rsplit('/').next().unwrap_or(""))?;
+            config::confined(self.root, path)?;
+        }
+        let mut args = if staged {
+            vec!["add", "-A", "--"]
+        } else if self.head().is_some() {
+            vec!["restore", "--staged", "--"]
+        } else {
+            vec!["rm", "--cached", "-f", "--"]
+        };
+        // Refuse directory pathspecs to preserve file-level selection.
+        if paths.iter().any(|p| self.root.join(p).is_dir()) {
+            return Err(AppError::input("请选择单个文件"));
+        }
+        args.extend(paths.iter().map(String::as_str));
+        self.run(&args)?;
+        Ok(())
+    }
+
+    pub fn review(&self, profile: &Profile) -> Result<Review> {
+        self.ready()?;
+        let branch = self.publish_branch(profile)?;
+        let head = self.head();
+        let tree = self.run(&["write-tree"])?;
+        if self.bytes(&["diff", "--cached", "--quiet"]).is_ok() {
+            return Err(AppError::new("empty", "暂存区没有更改"));
+        }
+        Ok(Review { branch, head, tree })
+    }
+
+    pub fn commit(&self, profile: &Profile, approved: &Review, message: &str) -> Result<String> {
+        if message.trim().is_empty() || message.len() > 8192 {
+            return Err(AppError::input("请填写提交说明（最多 8192 字节）"));
+        }
+        if &self.review(profile)? != approved {
+            return Err(AppError::new(
+                "changed",
+                "审核后分支、HEAD 或暂存区发生变化，请重新检查",
+            ));
+        }
+        let mut args = vec!["commit-tree", &approved.tree, "-m", message.trim()];
+        if let Some(parent) = &approved.head {
+            args.extend(["-p", parent]);
+        }
+        // Create the exact reviewed tree. Update the checked-out ref with a compare-and-swap.
+        let hash = self.run(&args)?;
+        if &self.review(profile)? != approved {
+            return Err(AppError::new(
+                "changed",
+                "提交期间暂存区发生变化，请重新检查",
+            ));
+        }
+        let format = self.run(&["rev-parse", "--show-object-format"])?;
+        let absent = "0".repeat(if format == "sha256" { 64 } else { 40 });
+        self.run(&[
+            "update-ref",
+            "-m",
+            "commit (BlogManager)",
+            &approved.branch,
+            &hash,
+            approved.head.as_deref().unwrap_or(&absent),
+        ])?;
+        Ok(hash)
+    }
+
+    fn review_base(&self, review: &Review) -> Result<String> {
+        check_hash(&review.tree)?;
+        if let Some(head) = &review.head {
+            check_hash(head)?;
+            Ok(head.clone())
+        } else {
+            self.run(&["mktree"])
+        }
+    }
+
+    pub fn review_files(&self, profile: &Profile) -> Result<ReviewFiles> {
+        let review = self.review(profile)?;
+        let base = self.review_base(&review)?;
+        let raw = self.bytes(&[
+            "diff",
+            "-M",
+            "--name-status",
+            "-z",
+            &base,
+            &review.tree,
+            "--",
+        ])?;
+        Ok(ReviewFiles {
+            review,
+            files: parse_name_status(&raw),
+        })
+    }
+
+    pub fn diff(
+        &self,
+        path: &str,
+        old_path: Option<&str>,
+        layer: Layer,
+        commit: Option<&str>,
+        review: Option<&Review>,
+    ) -> Result<Patch> {
+        let full = config::confined(self.root, path)?;
+        if let Some(old) = old_path {
+            config::confined(self.root, old)?;
+        }
+        if let Some(hash) = commit {
+            check_hash(hash)?;
+        }
+        let before_name = old_path.unwrap_or(path);
+        let reviewed_base = review.map(|review| self.review_base(review)).transpose()?;
+        let refs = if let Some((review, base)) = review.zip(reviewed_base.as_ref()) {
+            (
+                Some(format!("{base}:{before_name}")),
+                Some(format!("{}:{path}", review.tree)),
+            )
+        } else {
+            match (layer, commit) {
+                (_, Some(hash)) => (
+                    Some(format!("{hash}^:{before_name}")),
+                    Some(format!("{hash}:{path}")),
+                ),
+                (Layer::Index, None) => (
+                    Some(format!("HEAD:{before_name}")),
+                    Some(format!(":{path}")),
+                ),
+                (Layer::Worktree, None) => (Some(format!(":{before_name}")), None),
+                (Layer::Untracked, None) => (None, None),
+            }
+        };
+        let size = |object: &str| {
+            self.run(&["cat-file", "-s", object])
+                .ok()
+                .and_then(|s| s.parse::<u64>().ok())
+        };
+        let too_large = |n: u64| n > 2_000_000;
+        let big = refs.0.as_deref().and_then(size).is_some_and(too_large)
+            || refs.1.as_deref().and_then(size).is_some_and(too_large)
+            || refs.1.is_none() && full.metadata().is_ok_and(|m| too_large(m.len()));
+        if big {
+            return Ok(Patch {
+                text: String::new(),
+                notice: Some("文件超过 2 MB，已省略详细差异"),
+                before: None,
+                after: None,
+            });
+        }
+        let mut args = if let Some((review, base)) = review.zip(reviewed_base.as_ref()) {
+            vec![
+                "diff",
+                "-M",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--no-color",
+                base,
+                &review.tree,
+                "--",
+            ]
+        } else if let Some(hash) = commit {
+            vec![
+                "show",
+                "--format=",
+                "--first-parent",
+                "--diff-merges=first-parent",
+                "-M",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--no-color",
+                hash,
+                "--",
+            ]
+        } else {
+            match layer {
+                Layer::Index => vec![
+                    "diff",
+                    "--cached",
+                    "-M",
+                    "--no-ext-diff",
+                    "--no-textconv",
+                    "--no-color",
+                    "--",
+                ],
+                Layer::Worktree => vec![
+                    "diff",
+                    "-M",
+                    "--no-ext-diff",
+                    "--no-textconv",
+                    "--no-color",
+                    "--",
+                ],
+                Layer::Untracked => vec![
+                    "diff",
+                    "--no-index",
+                    "--no-ext-diff",
+                    "--no-textconv",
+                    "--no-color",
+                    "--",
+                    "/dev/null",
+                ],
+            }
+        };
+        args.push(path);
+        if let Some(old) = old_path.filter(|old| *old != path) {
+            args.push(old);
+        }
+        let bytes = if matches!(layer, Layer::Untracked) && commit.is_none() && review.is_none() {
+            let out = process::git_command(self.tools, self.root, None)?
+                .args(args)
+                .output()?;
+            if !matches!(out.status.code(), Some(0 | 1)) {
+                return Err(AppError::new(
+                    "diff",
+                    process::redact(&String::from_utf8_lossy(&out.stderr)),
+                ));
+            }
+            out.stdout
+        } else {
+            self.bytes(&args)?
+        };
+        let binary = std::str::from_utf8(&bytes).is_err()
+            || bytes.windows(13).any(|s| s == b"Binary files ");
+        let before = if binary {
+            refs.0
+                .as_deref()
+                .and_then(|spec| self.bytes(&["cat-file", "blob", spec]).ok())
+                .and_then(image)
+        } else {
+            None
+        };
+        let after = if binary {
+            match refs.1.as_deref() {
+                Some(spec) => self.bytes(&["cat-file", "blob", spec]).ok(),
+                None => fs::read(full).ok(),
+            }
+            .and_then(image)
+        } else {
+            None
+        };
+        let heavy = bytes.len() > 500_000 || bytes.iter().filter(|b| **b == b'\n').count() > 4000;
+        let notice = if binary {
+            Some("二进制文件")
+        } else if heavy {
+            Some("差异过大，请在外部编辑器查看")
+        } else {
+            None
+        };
+        Ok(Patch {
+            text: if notice.is_some() {
+                String::new()
+            } else {
+                String::from_utf8_lossy(&bytes).into()
+            },
+            notice,
+            before,
+            after,
+        })
+    }
+
+    pub fn identity(&self) -> BTreeMap<&str, String> {
+        [
+            (
+                "name",
+                self.run(&["config", "--get", "user.name"])
+                    .unwrap_or_default(),
+            ),
+            (
+                "email",
+                self.run(&["config", "--get", "user.email"])
+                    .unwrap_or_default(),
+            ),
+        ]
+        .into()
+    }
+
+    pub fn set_identity(&self, name: &str, email: &str) -> Result<()> {
+        if name.trim().is_empty()
+            || !email.contains('@')
+            || [name, email]
+                .iter()
+                .any(|v| v.chars().any(char::is_control))
+        {
+            return Err(AppError::input("请输入有效的提交者姓名和邮箱"));
+        }
+        self.run(&["config", "--local", "user.name", name])?;
+        self.run(&["config", "--local", "user.email", email])?;
+        Ok(())
+    }
+
+    fn log(&self, range: &str) -> Result<Vec<Commit>> {
+        let raw = self.bytes(&[
+            "log",
+            "-z",
+            "-n",
+            "100",
+            "--first-parent",
+            "--format=%H%x00%an%x00%aI%x00%s",
+            range,
+            "--",
+        ])?;
+        let decoded = String::from_utf8_lossy(&raw);
+        let fields: Vec<_> = decoded.split('\0').collect();
+        Ok(fields
+            .chunks_exact(4)
+            .map(|f| Commit {
+                hash: f[0].into(),
+                author: f[1].into(),
+                date: f[2].into(),
+                subject: f[3].into(),
+            })
+            .collect())
+    }
+
+    pub fn history(&self, tip: Option<&str>, fetched: bool) -> Result<History> {
+        let head = self.head();
+        let local = if head.is_some() {
+            self.log("HEAD")?
+        } else {
+            vec![]
+        };
+        let outgoing = if let (Some(tip), Some(_)) = (tip, &head) {
+            self.log(&format!("{tip}..HEAD"))?
+        } else if fetched && tip.is_none() {
+            local.clone()
+        } else {
+            vec![]
+        };
+        let incoming = match (tip, &head) {
+            (Some(tip), Some(_)) => self.log(&format!("HEAD..{tip}"))?,
+            (Some(tip), None) => self.log(tip)?,
+            _ => vec![],
+        };
+        Ok(History {
+            local,
+            outgoing,
+            incoming,
+        })
+    }
+
+    pub fn commit_files(&self, hash: &str) -> Result<Vec<Change>> {
+        check_hash(hash)?;
+        let raw = self.bytes(&[
+            "show",
+            "--format=",
+            "--first-parent",
+            "--diff-merges=first-parent",
+            "-M",
+            "--name-status",
+            "-z",
+            hash,
+            "--",
+        ])?;
+        Ok(parse_name_status(&raw))
+    }
+}
+
+fn parse_name_status(raw: &[u8]) -> Vec<Change> {
+    let data = String::from_utf8_lossy(raw);
+    let mut records = data.split_terminator('\0');
+    let mut files = vec![];
+    while let Some(status) = records.next() {
+        let Some(code) = status.chars().next() else {
+            continue;
+        };
+        let Some(first) = records.next() else {
+            break;
+        };
+        let (path, old) = if matches!(code, 'R' | 'C') {
+            let Some(path) = records.next() else {
+                break;
+            };
+            (path, Some(first))
+        } else {
+            (first, None)
+        };
+        files.push(change(path, old, code, '.', false));
+    }
+    files
+}
+
+pub fn root(tools: &Path, path: &Path) -> Result<PathBuf> {
+    let metadata = path.metadata()?;
+    let dir = if metadata.is_file() {
+        path.parent().ok_or_else(|| AppError::input("没有父目录"))?
+    } else {
+        path
+    };
+    let value = text(git(tools, dir, ["rev-parse", "--show-toplevel"], None)?);
+    Ok(PathBuf::from(value).canonicalize()?)
+}
+
+pub fn check_remote(url: &str) -> Result<()> {
+    let parsed = url::Url::parse(url).map_err(|_| AppError::input("请输入 HTTPS 仓库地址"))?;
+    if parsed.scheme() != "https"
+        || parsed.host().is_none()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+        || url.chars().any(char::is_control)
+    {
+        return Err(AppError::input("请输入不含凭据的 HTTPS 仓库地址"));
+    }
+    Ok(())
+}
+
+pub fn check_hash(value: &str) -> Result<()> {
+    if !matches!(value.len(), 40 | 64) || !value.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(AppError::input("无效的完整提交 SHA"));
+    }
+    Ok(())
+}
+
+fn change(
+    path: &str,
+    old_path: Option<&str>,
+    index: char,
+    worktree: char,
+    conflict: bool,
+) -> Change {
+    Change {
+        path: path.into(),
+        old_path: old_path.map(str::to_owned),
+        index,
+        worktree,
+        conflict,
+        staged: None,
+        unstaged: None,
+    }
+}
+fn parse_status(raw: &[u8]) -> Vec<Change> {
+    let decoded = String::from_utf8_lossy(raw);
+    let mut entries = decoded.split_terminator('\0');
+    let mut changes = vec![];
+    while let Some(entry) = entries.next() {
+        if let Some(path) = entry.strip_prefix("? ") {
+            changes.push(change(path, None, '?', '?', false));
+            continue;
+        }
+        let count = match entry.as_bytes().first() {
+            Some(b'1') => 9,
+            Some(b'2') => 10,
+            Some(b'u') => 11,
+            _ => continue,
+        };
+        let fields: Vec<_> = entry.splitn(count, ' ').collect();
+        if fields.len() != count || fields[1].len() != 2 {
+            continue;
+        }
+        let old = if count == 10 { entries.next() } else { None };
+        let mut xy = fields[1].chars();
+        changes.push(change(
+            fields[count - 1],
+            old,
+            xy.next().unwrap(),
+            xy.next().unwrap(),
+            count == 11,
+        ));
+    }
+    changes
+}
+fn numstat(raw: &[u8]) -> BTreeMap<String, Stats> {
+    let decoded = String::from_utf8_lossy(raw);
+    let mut entries = decoded.split_terminator('\0');
+    let mut result = BTreeMap::new();
+    while let Some(entry) = entries.next() {
+        let fields: Vec<_> = entry.splitn(3, '\t').collect();
+        if fields.len() != 3 {
+            continue;
+        }
+        let path = if fields[2].is_empty() {
+            entries.next();
+            entries.next().unwrap_or("")
+        } else {
+            fields[2]
+        };
+        result.insert(
+            path.into(),
+            Stats {
+                added: fields[0].parse().ok(),
+                deleted: fields[1].parse().ok(),
+            },
+        );
+    }
+    result
+}
+
+pub fn image(bytes: Vec<u8>) -> Option<String> {
+    let kind = if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        "png"
+    } else if bytes.starts_with(b"\xff\xd8\xff") {
+        "jpeg"
+    } else if bytes.starts_with(b"GIF8") {
+        "gif"
+    } else if bytes.get(8..12) == Some(b"WEBP") {
+        "webp"
+    } else if bytes.starts_with(b"BM") {
+        "bmp"
+    } else if bytes.starts_with(b"\x00\x00\x01\x00") {
+        "x-icon"
+    } else {
+        return None;
+    };
+    Some(format!(
+        "data:image/{kind};base64,{}",
+        STANDARD.encode(bytes)
+    ))
+}

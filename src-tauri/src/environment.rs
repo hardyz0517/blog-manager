@@ -1,0 +1,818 @@
+use crate::{
+    config::{self, Proxy},
+    process::{self, AppError, Result},
+};
+use reqwest::{blocking::Client, redirect::Policy};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::{
+    fs,
+    io::{BufRead, BufReader, Read, Write},
+    path::{Path, PathBuf},
+    process::{Output, Stdio},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
+    time::{Duration, Instant},
+};
+
+#[derive(Serialize)]
+pub struct Tool {
+    name: &'static str,
+    path: Option<String>,
+    version: Option<String>,
+    error: Option<String>,
+}
+#[derive(Serialize)]
+pub struct Auth {
+    account: Option<String>,
+    error: Option<String>,
+}
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Progress {
+    pub job: String,
+    pub stage: &'static str,
+    pub received: u64,
+    pub total: Option<u64>,
+    pub detail: String,
+}
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Deployment {
+    pub state: String,
+    pub sha: String,
+    pub url: Option<String>,
+    pub detail: Option<String>,
+}
+
+pub fn detect(tools: &Path, cwd: &Path) -> Vec<Tool> {
+    ["git", "gh", "node", "npm", "WebView2"]
+        .into_iter()
+        .map(|name| {
+            if name == "WebView2" {
+                return match tauri::webview_version() {
+                    Ok(version) => Tool {
+                        name,
+                        path: None,
+                        version: Some(version),
+                        error: None,
+                    },
+                    Err(error) => Tool {
+                        name,
+                        path: None,
+                        version: None,
+                        error: Some(error.to_string()),
+                    },
+                };
+            }
+            let found = if name == "npm" {
+                npm_cli(tools)
+            } else {
+                process::executable(name, tools)
+            };
+            match found {
+                Ok(path) => {
+                    let args = if name == "npm" {
+                        process::executable("node", tools).map(|node| {
+                            let mut command = process::command(&node, cwd);
+                            command.arg(&path).arg("--version");
+                            command
+                        })
+                    } else {
+                        let mut command = process::command(&path, cwd);
+                        command.arg("--version");
+                        Ok(command)
+                    };
+                    let version = args.and_then(|mut command| process::output(&mut command, name));
+                    match version {
+                        Ok(result) => Tool {
+                            name,
+                            path: Some(config::display(&path)),
+                            version: process::text(result.stdout)
+                                .lines()
+                                .next()
+                                .map(str::to_owned),
+                            error: None,
+                        },
+                        Err(error) => Tool {
+                            name,
+                            path: Some(config::display(&path)),
+                            version: None,
+                            error: Some(error.message),
+                        },
+                    }
+                }
+                Err(error) => Tool {
+                    name,
+                    path: None,
+                    version: None,
+                    error: Some(error.message),
+                },
+            }
+        })
+        .collect()
+}
+
+pub fn npm_cli(tools: &Path) -> Result<PathBuf> {
+    let node = process::executable("node", tools)?;
+    let search = std::env::var_os("PATH").unwrap_or_default();
+    let npm_path = std::iter::once(node.parent().unwrap().to_path_buf())
+        .chain(std::env::split_paths(&search).filter(|p| p.is_absolute()))
+        .map(|path| path.join("node_modules/npm/bin/npm-cli.js"))
+        .find(|p| p.is_file());
+    npm_path.ok_or_else(|| {
+        AppError::new(
+            "missingTool",
+            "未找到 npm。请安装带有 npm 的官方 Node.js 发行包",
+        )
+    })
+}
+
+fn gh_command(tools: &Path, cwd: &Path, proxy: Option<&Proxy>) -> Result<std::process::Command> {
+    let mut cmd = process::command(&process::executable("gh", tools)?, cwd);
+    if let Some(proxy) = proxy {
+        process::set_proxy(&mut cmd, proxy, "gh")?;
+    }
+    cmd.env("GH_PROMPT_DISABLED", "1")
+        .env("NO_COLOR", "1")
+        .env("GH_NO_UPDATE_NOTIFIER", "1");
+    Ok(cmd)
+}
+
+pub fn gh(tools: &Path, cwd: &Path, proxy: &Proxy, args: &[&str]) -> Result<Output> {
+    process::output(
+        gh_command(tools, cwd, Some(proxy))?.args(args),
+        "GitHub CLI",
+    )
+}
+
+pub fn auth(tools: &Path, cwd: &Path, proxy: &Proxy) -> Auth {
+    // Auth status can include a masked credential. Only return a validated login or a generic diagnostic.
+    match gh(
+        tools,
+        cwd,
+        proxy,
+        &["api", "--hostname", "github.com", "user", "--jq", ".login"],
+    ) {
+        Ok(result) => {
+            let login = process::text(result.stdout);
+            let valid = !login.is_empty()
+                && login.len() <= 39
+                && login.chars().all(|c| c.is_ascii_alphanumeric() || c == '-');
+            Auth {
+                account: valid.then_some(login),
+                error: (!valid).then(|| "无法解析登录账号".into()),
+            }
+        }
+        Err(error) => Auth {
+            account: None,
+            error: Some(error.message),
+        },
+    }
+}
+
+fn gh_hosts_file() -> Option<PathBuf> {
+    if let Some(path) = std::env::var_os("GH_CONFIG_DIR") {
+        return Some(PathBuf::from(path).join("hosts.yml"));
+    }
+    if let Some(path) = std::env::var_os("XDG_CONFIG_HOME") {
+        return Some(PathBuf::from(path).join("gh/hosts.yml"));
+    }
+    std::env::var_os("APPDATA").map(|path| PathBuf::from(path).join("GitHub CLI/hosts.yml"))
+}
+
+fn plaintext_credential() -> bool {
+    let Some(path) = gh_hosts_file() else {
+        return false;
+    };
+    let Ok(raw) = fs::read_to_string(path) else {
+        return false;
+    };
+    let Ok(value) = serde_yaml_ng::from_str::<serde_yaml_ng::Value>(&raw) else {
+        return false;
+    };
+    let Some(host) = value.get("github.com") else {
+        return false;
+    };
+    let Some(login) = host.get("user").and_then(serde_yaml_ng::Value::as_str) else {
+        return false;
+    };
+    host.get("oauth_token").is_some()
+        || host
+            .get("users")
+            .and_then(|v| v.get(login))
+            .and_then(|v| v.get("oauth_token"))
+            .is_some()
+}
+
+pub fn login(
+    tools: &Path,
+    cwd: &Path,
+    proxy: &Proxy,
+    send: impl Fn(Progress),
+    cancel: &AtomicBool,
+) -> Result<Auth> {
+    if plaintext_credential() {
+        return Err(AppError::new(
+            "auth",
+            "GitHub CLI 的当前账号使用文件存储凭据。请先在设置中退出该账号",
+        ));
+    }
+    for variable in ["GH_TOKEN", "GITHUB_TOKEN"] {
+        if std::env::var_os(variable).is_some() {
+            return Err(AppError::new(
+                "auth",
+                "GitHub CLI 正通过进程环境认证。请从未设置 GitHub Token 的会话重新启动应用后登录",
+            ));
+        }
+    }
+    require_keyring()?;
+    let (reader, writer) = os_pipe::pipe()?;
+    let mut child = gh_command(tools, cwd, Some(proxy))?
+        .args([
+            "auth",
+            "login",
+            "--hostname",
+            "github.com",
+            "--web",
+            "--skip-ssh-key",
+        ])
+        .stdout(Stdio::from(writer.try_clone()?))
+        .stderr(Stdio::from(writer))
+        .spawn()?;
+    let (tx, rx) = mpsc::channel();
+    let _reader = std::thread::spawn(move || {
+        for line in BufReader::new(reader)
+            .lines()
+            .map_while(std::result::Result::ok)
+        {
+            if tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    let start = Instant::now();
+    let status = loop {
+        if cancel.load(Ordering::Relaxed) || start.elapsed() > Duration::from_secs(900) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(AppError::new("cancelled", "设备授权已取消或超时"));
+        }
+        if let Ok(line) = rx.recv_timeout(Duration::from_millis(150)) {
+            let code = line.split_whitespace().find(|word| {
+                let b = word.as_bytes();
+                b.len() == 9
+                    && b[4] == b'-'
+                    && b.iter()
+                        .enumerate()
+                        .all(|(i, b)| i == 4 || b.is_ascii_uppercase() || b.is_ascii_digit())
+            });
+            if let Some(code) = code {
+                send(Progress {
+                    job: "auth".into(),
+                    stage: "device",
+                    received: 0,
+                    total: None,
+                    detail: code.into(),
+                });
+            }
+        }
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+    };
+    if plaintext_credential() {
+        logout(tools, cwd)?;
+        return Err(AppError::new(
+            "auth",
+            "Windows 凭据存储不可用，已清除 GitHub CLI 的文件凭据",
+        ));
+    }
+    if !status.success() {
+        return Err(AppError::new(
+            "auth",
+            "设备授权未完成。请检查浏览器、代理和 GitHub CLI 版本，再重试",
+        ));
+    }
+    Ok(auth(tools, cwd, proxy))
+}
+
+pub fn logout(tools: &Path, cwd: &Path) -> Result<()> {
+    let account = process::output(
+        gh_command(tools, cwd, None)?.args([
+            "auth",
+            "status",
+            "--active",
+            "--hostname",
+            "github.com",
+            "--json",
+            "hosts",
+            "--jq",
+            ".hosts[\"github.com\"][] | select(.active) | .login",
+        ]),
+        "GitHub CLI",
+    )
+    .ok()
+    .map(|output| process::text(output.stdout))
+    .filter(|value| {
+        !value.is_empty()
+            && value
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    });
+    let mut command = gh_command(tools, cwd, None)?;
+    command.args(["auth", "logout", "--hostname", "github.com"]);
+    if let Some(account) = account {
+        command.args(["--user", &account]);
+    }
+    process::output(&mut command, "GitHub CLI")?;
+    Ok(())
+}
+
+fn require_keyring() -> Result<()> {
+    use windows_sys::Win32::Security::Credentials::*;
+    let mut label: Vec<u16> = format!("BlogManager:credential-check:{}", std::process::id())
+        .encode_utf16()
+        .chain(Some(0))
+        .collect();
+    let mut probe = [0u8];
+    let credential = CREDENTIALW {
+        Type: CRED_TYPE_GENERIC,
+        TargetName: label.as_mut_ptr(),
+        CredentialBlobSize: 1,
+        CredentialBlob: probe.as_mut_ptr(),
+        Persist: CRED_PERSIST_LOCAL_MACHINE,
+        ..CREDENTIALW::default()
+    };
+    let saved = unsafe { CredWriteW(&credential, 0) } != 0;
+    if !saved {
+        return Err(AppError::new(
+            "auth",
+            "Windows 凭据存储不可用，无法开始设备授权",
+        ));
+    }
+    if unsafe { CredDeleteW(label.as_ptr(), CRED_TYPE_GENERIC, 0) } == 0 {
+        return Err(AppError::new("auth", "Windows 凭据存储无法清理会话记录"));
+    }
+    Ok(())
+}
+
+#[derive(Deserialize)]
+struct Release {
+    assets: Vec<Asset>,
+}
+#[derive(Deserialize)]
+struct Asset {
+    name: String,
+    browser_download_url: String,
+    digest: Option<String>,
+}
+#[derive(Deserialize)]
+struct NodeRelease {
+    version: String,
+    lts: serde_json::Value,
+    files: Vec<String>,
+}
+
+fn official_url(url: &url::Url) -> bool {
+    matches!(
+        url.host_str(),
+        Some(
+            "github.com"
+                | "api.github.com"
+                | "release-assets.githubusercontent.com"
+                | "objects.githubusercontent.com"
+                | "nodejs.org"
+        )
+    ) && url.scheme() == "https"
+}
+fn client(proxy: &Proxy) -> Result<Client> {
+    let builder = Client::builder()
+        .no_proxy()
+        .user_agent("BlogManager/1.0")
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(300))
+        .redirect(Policy::custom(|attempt| {
+            if attempt.previous().len() < 8 && official_url(attempt.url()) {
+                attempt.follow()
+            } else {
+                attempt.error("unexpected download redirect")
+            }
+        }));
+    let builder = if let Some(endpoint) = process::proxy_url(proxy, "download")? {
+        builder.proxy(reqwest::Proxy::all(&endpoint).map_err(network_error)?)
+    } else {
+        builder
+    };
+    builder.build().map_err(network_error)
+}
+fn network_error(error: reqwest::Error) -> AppError {
+    AppError::new(
+        "network",
+        format!(
+            "下载或网络请求失败：{}",
+            process::redact(&error.without_url().to_string())
+        ),
+    )
+}
+
+pub fn node_range(requirement: &str) -> Result<node_semver::Range> {
+    requirement
+        .parse()
+        .map_err(|_| AppError::input(format!("无法解析 Node.js 版本范围 {requirement:?}")))
+}
+
+fn archive(client: &Client, name: &str, requirement: Option<&str>) -> Result<(String, String)> {
+    let arm64 = std::env::consts::ARCH == "aarch64";
+    if name == "node" {
+        let arch = if arm64 { "win-arm64" } else { "win-x64" };
+        let requirement = node_range(requirement.unwrap_or(">=20"))?;
+        let releases: Vec<NodeRelease> = client
+            .get("https://nodejs.org/dist/index.json")
+            .send()
+            .and_then(|r| r.error_for_status())
+            .and_then(|r| r.json())
+            .map_err(network_error)?;
+        let release = releases
+            .into_iter()
+            .filter(|r| r.lts.is_string())
+            .find(|r| {
+                r.version
+                    .trim_start_matches('v')
+                    .parse::<node_semver::Version>()
+                    .is_ok_and(|version| requirement.satisfies(&version))
+                    && r.files.iter().any(|f| f == &format!("{arch}-zip"))
+            })
+            .ok_or_else(|| AppError::new("download", "没有找到兼容的官方 Node.js LTS 发行包"))?;
+        let base = format!("https://nodejs.org/dist/{}", release.version);
+        let file = format!("node-{}-{arch}.zip", release.version);
+        let hashes = client
+            .get(format!("{base}/SHASUMS256.txt"))
+            .send()
+            .and_then(|r| r.error_for_status())
+            .and_then(|r| r.text())
+            .map_err(network_error)?;
+        let digest = hashes
+            .lines()
+            .find_map(|line| {
+                let mut parts = line.split_whitespace();
+                let sum = parts.next()?;
+                (parts.next()? == file).then_some(sum)
+            })
+            .ok_or_else(|| AppError::new("download", "官方 Node.js 校验列表缺少目标压缩包"))?;
+        return Ok((format!("{base}/{file}"), digest.into()));
+    }
+    let (repo, prefix, suffix) = match name {
+        "git" => (
+            "git-for-windows/git",
+            "MinGit-",
+            if arm64 { "-arm64.zip" } else { "-64-bit.zip" },
+        ),
+        "gh" => (
+            "cli/cli",
+            "gh_",
+            if arm64 {
+                "_windows_arm64.zip"
+            } else {
+                "_windows_amd64.zip"
+            },
+        ),
+        _ => return Err(AppError::input("未知工具")),
+    };
+    let response = client
+        .get(format!(
+            "https://api.github.com/repos/{repo}/releases/latest"
+        ))
+        .send()
+        .map_err(network_error)?;
+    if matches!(response.status().as_u16(), 403 | 429) {
+        // School networks can exhaust the shared anonymous GitHub API quota.
+        // These fallback asset digests are copied from the official Releases API.
+        let (tag, file, sha256) = match (name, arm64) {
+            ("git", false) => (
+                "v2.56.1.windows.2",
+                "MinGit-2.56.1.2-64-bit.zip",
+                "e9a9cad9be796c049d2bf709aadb728d85615011675b8e0c67548bda66f30d28",
+            ),
+            ("git", true) => (
+                "v2.56.1.windows.2",
+                "MinGit-2.56.1.2-arm64.zip",
+                "84ae1d8b39131a6ad363004a3681cc9fa7490ce8eb82bc4f956fa047a2701caf",
+            ),
+            ("gh", false) => (
+                "v2.106.1",
+                "gh_2.106.1_windows_amd64.zip",
+                "13a7ffb0aee8d0a172a6749916dd6d7b6b5013d4c3b08ef0533c6be769f61425",
+            ),
+            ("gh", true) => (
+                "v2.106.1",
+                "gh_2.106.1_windows_arm64.zip",
+                "b52787c41fe94a0b38b33c703e24214fc74b05181f9f64d3c628e720e6867396",
+            ),
+            _ => unreachable!(),
+        };
+        return Ok((
+            format!("https://github.com/{repo}/releases/download/{tag}/{file}"),
+            sha256.into(),
+        ));
+    }
+    let release: Release = response
+        .error_for_status()
+        .and_then(|r| r.json())
+        .map_err(network_error)?;
+    let asset = release
+        .assets
+        .into_iter()
+        .find(|asset| {
+            asset.name.starts_with(prefix)
+                && asset.name.ends_with(suffix)
+                && !asset.name.contains("busybox")
+        })
+        .ok_or_else(|| AppError::new("download", "官方发布缺少 Windows ZIP 安装包"))?;
+    let digest = asset
+        .digest
+        .as_deref()
+        .and_then(|v| v.strip_prefix("sha256:"))
+        .ok_or_else(|| AppError::new("download", "官方发布未提供 SHA-256"))?;
+    Ok((asset.browser_download_url, digest.into()))
+}
+
+pub fn install(
+    tools: &Path,
+    name: &str,
+    proxy: &Proxy,
+    requirement: Option<&str>,
+    send: impl Fn(Progress),
+    cancel: &AtomicBool,
+) -> Result<()> {
+    let progress = |stage, received, total, detail: &str| {
+        send(Progress {
+            job: name.into(),
+            stage,
+            received,
+            total,
+            detail: detail.into(),
+        })
+    };
+    let ensure_active = || {
+        if cancel.load(Ordering::Relaxed) {
+            Err(AppError::new("cancelled", "下载已取消"))
+        } else {
+            Ok(())
+        }
+    };
+    progress("resolve", 0, None, "正在查询官方发行包");
+    let client = client(proxy)?;
+    let (source, checksum) = archive(&client, name, requirement)?;
+    let url = url::Url::parse(&source).map_err(|_| AppError::input("发行包地址无效"))?;
+    if !official_url(&url) {
+        return Err(AppError::input("发行包地址超出官方来源"));
+    }
+    ensure_active()?;
+    fs::create_dir_all(tools)?;
+    let work = tempfile::tempdir_in(tools)?;
+    let file = work.path().join("tool.zip");
+    let mut out = fs::File::create(&file)?;
+    let mut remote = client
+        .get(url)
+        .send()
+        .and_then(|r| r.error_for_status())
+        .map_err(network_error)?;
+    let total = remote.content_length();
+    let mut n = 0u64;
+    let mut digest = Sha256::new();
+    let mut buffer = [0u8; 65536];
+    let mut last_progress = Instant::now();
+    progress("download", n, total, "下载中");
+    loop {
+        ensure_active()?;
+        let read = remote.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        n += read as u64;
+        if n > 240_000_000 {
+            return Err(AppError::new("download", "发行包超过大小限制"));
+        }
+        out.write_all(&buffer[..read])?;
+        digest.update(&buffer[..read]);
+        if last_progress.elapsed() > Duration::from_millis(200) {
+            progress("download", n, total, "下载中");
+            last_progress = Instant::now();
+        }
+    }
+    drop(out);
+    if !checksum.eq_ignore_ascii_case(&format!("{:x}", digest.finalize())) {
+        return Err(AppError::new("checksum", "SHA-256 校验失败，未安装"));
+    }
+    progress("extract", n, total, "校验通过，正在解压");
+    let folder = work.path().join("extract");
+    fs::create_dir(&folder)?;
+    let mut zip = zip::ZipArchive::new(fs::File::open(&file)?).map_err(zip_error)?;
+    let mut size = 0u64;
+    for i in 0..zip.len() {
+        ensure_active()?;
+        let mut entry = zip.by_index(i).map_err(zip_error)?;
+        let path = entry
+            .enclosed_name()
+            .ok_or_else(|| AppError::input("ZIP 路径越界"))?;
+        let relative = path
+            .to_str()
+            .ok_or_else(|| AppError::input("ZIP 路径不是 UTF-8"))?;
+        let target = config::confined(&folder.canonicalize()?, relative)?;
+        if entry.is_symlink() {
+            return Err(AppError::input("ZIP 内包含符号链接"));
+        }
+        size = size.saturating_add(entry.size());
+        if size > 850_000_000 {
+            return Err(AppError::new("download", "解压内容超过大小限制"));
+        }
+        if entry.is_dir() {
+            fs::create_dir_all(target)?;
+        } else {
+            if let Some(parent) = target.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            std::io::copy(&mut entry, &mut fs::File::create(target)?)?;
+        }
+    }
+    let expected = match name {
+        "git" => "cmd/git.exe",
+        "gh" => "bin/gh.exe",
+        "node" => "node.exe",
+        _ => unreachable!(),
+    };
+    let source = if folder.join(expected).is_file() {
+        folder
+    } else {
+        fs::read_dir(folder)?
+            .filter_map(std::result::Result::ok)
+            .find(|entry| entry.path().join(expected).is_file())
+            .ok_or_else(|| AppError::new("download", format!("官方压缩包中找不到 {expected}")))?
+            .path()
+    };
+    ensure_active()?;
+    let destination = tools.join(name);
+    if destination.exists() {
+        return Err(AppError::new(
+            "toolExists",
+            "私有工具目录已存在。已保留现有文件",
+        ));
+    }
+    fs::rename(source, destination)?;
+    progress("done", n, total, "安装完成");
+    Ok(())
+}
+fn zip_error(error: zip::result::ZipError) -> AppError {
+    AppError::new("archive", error.to_string())
+}
+
+pub fn diagnostics(tools: &Path, cwd: &Path, proxy: &Proxy) -> serde_json::Value {
+    use serde_json::json;
+    let report = |value: Result<()>| match value {
+        Ok(()) => json!({"ok": true}),
+        Err(error) => json!({"ok": false, "detail": error.message}),
+    };
+    let (git, gh, download) = std::thread::scope(|scope| {
+        let a = scope.spawn(|| {
+            process::git(
+                tools,
+                cwd,
+                ["ls-remote", "https://github.com/git/git.git", "HEAD"],
+                Some(proxy),
+            )
+            .map(|_| ())
+        });
+        let b = scope.spawn(|| {
+            gh(
+                tools,
+                cwd,
+                proxy,
+                &["api", "rate_limit", "--jq", ".rate.limit"],
+            )
+            .map(|_| ())
+        });
+        let c = scope.spawn(|| {
+            client(proxy).and_then(|client| {
+                client
+                    .get("https://api.github.com/")
+                    .send()
+                    .and_then(|r| r.error_for_status())
+                    .map(|_| ())
+                    .map_err(network_error)
+            })
+        });
+        (a.join().unwrap(), b.join().unwrap(), c.join().unwrap())
+    });
+    json!({ "git": report(git), "gh": report(gh), "download": report(download) })
+}
+
+pub fn github_slug(remote: &str) -> Option<String> {
+    let rest = remote
+        .strip_prefix("https://github.com/")
+        .or_else(|| remote.strip_prefix("git@github.com:"))
+        .or_else(|| remote.strip_prefix("ssh://git@github.com/"))?;
+    let repo = rest.trim_end_matches('/').trim_end_matches(".git");
+    let parts: Vec<_> = repo.split('/').collect();
+    (parts.len() == 2
+        && parts.iter().all(|p| {
+            !p.is_empty()
+                && p.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "_.-".contains(c))
+        }))
+    .then(|| repo.to_owned())
+}
+
+pub fn deployment(
+    tools: &Path,
+    cwd: &Path,
+    proxy: &Proxy,
+    remote: &str,
+    branch: &str,
+    workflow: &str,
+    sha: &str,
+) -> Result<Deployment> {
+    crate::git::check_hash(sha)?;
+    let repo =
+        github_slug(remote).ok_or_else(|| AppError::input("当前发布远端不是 GitHub 仓库"))?;
+    let result = gh(
+        tools,
+        cwd,
+        proxy,
+        &[
+            "run",
+            "list",
+            "--repo",
+            &repo,
+            "--workflow",
+            workflow,
+            "--branch",
+            branch,
+            "--commit",
+            sha,
+            "--limit",
+            "10",
+            "--json",
+            "headSha,status,conclusion,url,databaseId,createdAt",
+        ],
+    )?;
+    let runs: Vec<serde_json::Value> = serde_json::from_slice(&result.stdout)?;
+    let Some(run) = runs.iter().find(|r| r["headSha"].as_str() == Some(sha)) else {
+        return Ok(Deployment {
+            sha: sha.into(),
+            state: "waiting".into(),
+            url: None,
+            detail: Some("暂未发现关联的工作流运行".into()),
+        });
+    };
+    let status = run["status"].as_str().unwrap_or("");
+    let conclusion = run["conclusion"].as_str().unwrap_or("");
+    let state = match (status, conclusion) {
+        ("completed", "success") => "success",
+        ("completed", _) => "failed",
+        ("in_progress", _) => "running",
+        _ => "waiting",
+    };
+    let detail = if state == "failed" {
+        let failed = run["databaseId"].as_u64().and_then(|id| {
+            let data = gh(
+                tools,
+                cwd,
+                proxy,
+                &[
+                    "run",
+                    "view",
+                    &id.to_string(),
+                    "--repo",
+                    &repo,
+                    "--json",
+                    "jobs",
+                ],
+            )
+            .ok()?;
+            let data: serde_json::Value = serde_json::from_slice(&data.stdout).ok()?;
+            let jobs: Vec<_> = data["jobs"]
+                .as_array()?
+                .iter()
+                .filter(|job| job["conclusion"] == "failure")
+                .filter_map(|job| job["name"].as_str())
+                .map(process::redact)
+                .collect();
+            (!jobs.is_empty()).then(|| format!("失败任务：{}", jobs.join("、")))
+        });
+        failed.or_else(|| Some(format!("工作流结果：{conclusion}")))
+    } else {
+        None
+    };
+    Ok(Deployment {
+        sha: sha.into(),
+        state: state.into(),
+        detail,
+        url: run["url"]
+            .as_str()
+            .filter(|v| v.starts_with("https://github.com/"))
+            .map(str::to_owned),
+    })
+}

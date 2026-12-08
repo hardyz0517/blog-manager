@@ -1,0 +1,32 @@
+import { createContext, useContext } from 'react'
+import type { useAction, useProgress } from '../hooks/useAsync'
+import type { Kind, Profile, Repository, Settings, Status } from '../services/api'
+
+export type Page = 'workspace' | 'content' | 'changes' | 'history' | 'settings'
+export type Location = { page: Page; kind?: Kind; path?: string }
+
+export type AppState = {
+  settings: Settings
+  repo?: Repository
+  status?: Status
+  statusError?: string
+  statusLoading: boolean
+  profile?: Profile
+  action: ReturnType<typeof useAction>
+  events: ReturnType<typeof useProgress>
+  location: Location
+  go: (location: Location) => void
+  saveSettings: (value: Settings) => void
+  reload: () => void
+  revision: number
+  create: (kind: Kind) => void
+  showPreview: () => void
+}
+
+export const AppContext = createContext<AppState | null>(null)
+
+export function useApp() {
+  const value = useContext(AppContext)
+  if (!value) throw new Error('AppContext is missing')
+  return value
+}

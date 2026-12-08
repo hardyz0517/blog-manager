@@ -1,0 +1,77 @@
+import { invoke } from '@tauri-apps/api/core'
+import { listen } from '@tauri-apps/api/event'
+
+export type Kind = 'blog' | 'docs' | 'moments'
+export const kinds: Kind[] = ['blog', 'docs', 'moments']
+export const kindLabel: Record<Kind, string> = { blog: '博客文章', docs: '知识笔记', moments: '短动态' }
+
+export type Theme = 'light' | 'dark' | 'system'
+export type Proxy = { mode: 'system' | 'direct' | 'http' | 'socks5'; host: string; port: number }
+export type FetchRecord = { timestamp: string; remote: string; tips: Record<string, string> }
+export type Repository = { root: string; name: string; fetched: FetchRecord | null; published: string | null; categories: Record<string, string> }
+export type Settings = { theme: Theme; proxy: Proxy; editor: string; repositories: Repository[]; active: string | null }
+export type Profile = { blog: Section; docs: Section; moments: Section; branch: string; remote: string; website: string; workflow: string; previewScript: string }
+export type Section = { directory: string; template: string | null; extension: 'md' | 'mdx'; assets: string }
+export type Identity = { name: string; email: string }
+
+type Stats = { added: number | null; deleted: number | null }
+export type Change = { path: string; oldPath: string | null; index: string; worktree: string; conflict: boolean; staged: Stats | null; unstaged: Stats | null }
+export type Status = {
+  branch: string; head: string | null; upstream: string | null; remoteUrl: string | null; publishBranch: string;
+  ahead: number | null; behind: number | null; lastFetch: string | null; operation: string | null; changes: Change[];
+}
+export type Layer = 'index' | 'worktree' | 'untracked'
+export type Patch = { text: string; notice: string | null; before: string | null; after: string | null }
+export type Review = { branch: string; head: string | null; tree: string }
+export type Commit = { hash: string; author: string; date: string; subject: string }
+export type History = { local: Commit[]; outgoing: Commit[]; incoming: Commit[] }
+
+export type Entry = { path: string; directory: string; title: string; labels: string[]; updated: number; draft: boolean; malformed: boolean }
+export type Catalog = {
+  entries: Entry[]; directories: string[]; categories: string[]; authors: Record<string, string>; tags: Record<string, string>;
+  defaultTags: Record<string, string[]>; date: string; recentCategory: string | null; extension: string;
+}
+export type NewContent = { kind: Kind; category: string; title: string; description: string; stem: string; date: string; authors: string[]; tags: string[]; draft: boolean; body: string }
+export type Metadata = { yaml: string; revision: string }
+export type ImportedImage = { path: string; publicUrl: string; markdown: string; preview: string | null }
+
+export type Tool = { name: string; path: string | null; version: string | null; error: string | null }
+export type Progress = { job: string; stage: string; received: number; total: number | null; detail: string }
+export type Auth = { account: string | null; error: string | null }
+export type Diagnostics = Record<'git' | 'gh' | 'download', { ok: boolean; detail?: string }>
+export type Deployment = { sha: string; state: 'waiting' | 'running' | 'success' | 'failed'; url: string | null; detail: string | null }
+export type PreviewInfo = { script: string; requirement: string; nodeVersion: string | null; missing: string | null; dependenciesCurrent: boolean; installCommand: string; previewCommand: string }
+export type PreviewSnapshot = { phase: 'idle' | 'starting' | 'running' | 'installing' | 'stopped' | 'installed' | 'failed'; url: string | null; detail: string | null; logs: string[] }
+
+export function request<T>(action: string, params: Record<string, unknown> = {}): Promise<T> {
+  return invoke<T>('api', { request: { action, ...params } })
+}
+
+export function repository<T>(root: string, action: string, params: Record<string, unknown> = {}): Promise<T> {
+  return request<T>('repository', { root, operation: { action, ...params } })
+}
+
+export function onProgress(callback: (progress: Progress) => void) {
+  return listen<Progress>('operation-progress', ({ payload }) => callback(payload))
+}
+
+export function errorText(error: unknown) {
+  if (typeof error === 'object' && error && 'message' in error) return String(error.message)
+  return String(error)
+}
+
+export function displayPath(path: string) {
+  if (path.startsWith('\\\\?\\UNC\\')) return '\\\\' + path.slice(8)
+  return path.replace(/^\\\\\?\\/, '')
+}
+
+export function baseName(path: string) { return path.split(/[/\\]/).at(-1) || path }
+
+export function when(date: string | number) {
+  return new Intl.DateTimeFormat('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' }).format(new Date(date))
+}
+
+export function githubUrl(remote?: string | null) {
+  const match = remote?.match(/^(?:https:\/\/github\.com\/|git@github\.com:|ssh:\/\/git@github\.com\/)([\w.-]+\/[\w.-]+)\/?$/)
+  return match ? 'https://github.com/' + match[1].replace(/\.git$/, '') : undefined
+}
