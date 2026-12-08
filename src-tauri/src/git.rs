@@ -250,6 +250,7 @@ impl Repo<'_> {
                 "fetch",
                 "--prune",
                 "--no-tags",
+                "--no-recurse-submodules",
                 "--",
                 &profile.remote,
                 &format!("+refs/heads/*:{prefix}*"),
@@ -303,12 +304,24 @@ impl Repo<'_> {
         Ok(())
     }
 
-    pub fn push(&self, profile: &Profile, proxy: &Proxy, fetched: &FetchRecord) -> Result<String> {
+    pub fn push(
+        &self,
+        profile: &Profile,
+        proxy: &Proxy,
+        fetched: &FetchRecord,
+        expected: Option<&str>,
+    ) -> Result<String> {
         self.ready()?;
         let destination = self.publish_branch(profile)?;
         let head = self
             .head()
             .ok_or_else(|| AppError::new("git", "当前分支还没有提交"))?;
+        if expected.is_some_and(|sha| sha != head) {
+            return Err(AppError::new(
+                "changed",
+                "发布分支在审核后发生变化，请检查待推送提交",
+            ));
+        }
         if let Some(tip) = fetched.tips.get(&profile.branch) {
             self.run(&["merge-base", "--is-ancestor", tip, &head])
                 .map_err(|_| {
@@ -322,6 +335,7 @@ impl Repo<'_> {
             &[
                 "push",
                 "--porcelain",
+                "--recurse-submodules=no",
                 "--",
                 &profile.remote,
                 &format!("{head}:{destination}"),

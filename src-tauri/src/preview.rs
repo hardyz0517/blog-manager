@@ -203,6 +203,10 @@ impl Project {
             .arg(npm)
             .env("PATH", process::prepend_path(node.parent().unwrap())?)
             .env_remove("NODE_OPTIONS")
+            .env_remove("GH_TOKEN")
+            .env_remove("GITHUB_TOKEN")
+            .env_remove("GH_ENTERPRISE_TOKEN")
+            .env_remove("GITHUB_ENTERPRISE_TOKEN")
             .env("BROWSER", "none")
             .env("HOST", "127.0.0.1");
         process::set_proxy(&mut command, proxy, "npm")?;

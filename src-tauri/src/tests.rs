@@ -162,7 +162,17 @@ fn fetch_pull_divergence_and_push_retry() {
         .unwrap();
     let fetched = repo.fetch(&profile, &direct).unwrap();
     assert!(fetched.tips.is_empty());
-    assert_eq!(repo.push(&profile, &direct, &fetched).unwrap(), commit);
+    assert_eq!(
+        repo.push(&profile, &direct, &fetched, Some(&"0".repeat(40)))
+            .unwrap_err()
+            .code,
+        "changed"
+    );
+    assert_eq!(
+        repo.push(&profile, &direct, &fetched, Some(&commit))
+            .unwrap(),
+        commit
+    );
     local_git(
         parent,
         &[
@@ -203,7 +213,9 @@ fn fetch_pull_divergence_and_push_retry() {
     assert_eq!(status["ahead"], 1);
     assert!(repo.fast_forward(&profile, &diverged).is_err());
     assert_eq!(
-        repo.push(&profile, &direct, &diverged).unwrap_err().code,
+        repo.push(&profile, &direct, &diverged, None)
+            .unwrap_err()
+            .code,
         "behind"
     );
     assert_eq!(fixture.run(&["rev-parse", "HEAD"]), only_local);
@@ -217,8 +229,13 @@ fn fetch_pull_divergence_and_push_retry() {
     fixture.run(&["merge", "--no-edit", "origin/main"]);
     let merged = fixture.run(&["rev-parse", "HEAD"]);
     assert_eq!(
-        repo.push(&profile, &direct, &repo.fetch(&profile, &direct).unwrap())
-            .unwrap(),
+        repo.push(
+            &profile,
+            &direct,
+            &repo.fetch(&profile, &direct).unwrap(),
+            Some(&merged)
+        )
+        .unwrap(),
         merged
     );
     assert_eq!(fixture.run(&["rev-parse", "HEAD"]), merged);

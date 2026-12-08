@@ -51,7 +51,7 @@ function ChangesPane({ root }: { root: string }) {
       setReview(undefined)
       setMessage('')
       if (publish) {
-        try { await repository(root, 'push') }
+        try { await repository(root, 'pushReviewed', { sha: commit }) }
         catch (error) { throw new Error(`本地提交 ${commit.slice(0, 8)} 已创建。推送失败，可点击「重试推送」。\n${errorText(error)}`) }
       }
       return commit

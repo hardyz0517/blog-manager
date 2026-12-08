@@ -79,6 +79,9 @@ impl Context {
             .to_string_lossy()
             .into_owned();
         self.save(|settings| {
+            if settings.active.as_ref() != Some(&root) && self.preview.busy()? {
+                return Err(AppError::new("busy", "切换仓库前请先停止预览或依赖安装"));
+            }
             if !settings.repositories.iter().any(|r| r.root == root) {
                 settings.repositories.push(Repository {
                     root: root.clone(),
@@ -186,6 +189,9 @@ enum RepoRequest {
     Fetch,
     Pull,
     Push,
+    PushReviewed {
+        sha: String,
+    },
     Review,
     Commit {
         review: git::Review,
@@ -441,7 +447,10 @@ fn repository(
     match op {
         RepoRequest::Profile => encode(&profile),
         RepoRequest::Status => encode(repo.status(&profile, stored.fetched.as_ref())?),
-        RepoRequest::Fetch | RepoRequest::Pull | RepoRequest::Push => {
+        RepoRequest::Fetch
+        | RepoRequest::Pull
+        | RepoRequest::Push
+        | RepoRequest::PushReviewed { .. } => {
             let _write = ctx.writing()?;
             sync_step("fetch", "正在获取远端状态");
             let fetched = repo.fetch(&profile, proxy)?;
@@ -451,9 +460,14 @@ fn repository(
                     sync_step("pull", "正在执行快进拉取");
                     repo.fast_forward(&profile, &fetched)?;
                 }
-                RepoRequest::Push => {
+                RepoRequest::Push | RepoRequest::PushReviewed { .. } => {
                     sync_step("push", "正在推送已提交内容");
-                    let hash = repo.push(&profile, proxy, &fetched)?;
+                    let reviewed = if let RepoRequest::PushReviewed { sha } = &op {
+                        Some(sha.as_str())
+                    } else {
+                        None
+                    };
+                    let hash = repo.push(&profile, proxy, &fetched, reviewed)?;
                     ctx.record(root, |r| r.published = Some(hash.clone()))?;
                     return Ok(json!({"sha": hash}));
                 }
