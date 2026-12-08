@@ -1,0 +1,10 @@
+node_modules/
+dist/
+src-tauri/target/
+release/
+*.local
+.env
+.env.*
+*.log
+.DS_Store
+/初步讨论.md
