@@ -1,5 +1,14 @@
 # 技术决策
 
+## v1.1.0 界面重构
+
+- 采用 Zinc 语义 Token、Windows 系统字体及原生标题栏主题 API。普通交互使用中性色，红绿用于危险、成功和 Git 差异。
+- Radix 负责下拉、操作菜单、提示、确认对话框、折叠与设置分类。用 CSS 实现短动效及减少动态效果支持。拆分第三方 UI 模块以便按页加载。
+- 覆盖式滚动采用 OverlayScrollbars 和其官方 React 组件。Diff 表格按真实行宽计算横向滚动范围，保留浏览器文本选择。分栏复用已有指针和键盘交互。
+- 设置的常规与网络分别显式保存，沿用现有 IPC 与配置文件。工具检测及账号检查在打开对应分类时发起。
+
+## v1.0.0
+
 - 使用 Tauri 2、Rust、React、Vite、Tailwind CSS、Radix Dialog、CSS 动效、Lucide 和 react-diff-view。表单保留 Windows 原生控件语义。Diff 与历史页面延迟加载。
 - 固定 Tauri JS API 与对话框插件的匹配 minor 版本，避免 Tauri CLI 的跨版本构建拒绝。使用 Vitest 5 解决旧版本的已知依赖问题。
 - 下载器使用 reqwest 0.13 的 Windows 原生 TLS。Git 和 gh 使用 GitHub Releases 官方摘要，出现共享 API 限流时退回已校验的官方版本。Node.js 根据项目版本范围匹配官方 LTS，并验证 SHASUMS256。
