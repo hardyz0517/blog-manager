@@ -1,7 +1,8 @@
 import { ArrowUpRight, Download, Play, RotateCw, Square, Terminal } from 'lucide-react'
-import { useEffect, useState } from 'react'
+import { useEffect, useEffectEvent, useState } from 'react'
 import { useApp } from '../../app/context'
 import { Button, Message, Modal, Pending } from '../../components/ui'
+import { ScrollArea } from '../../components/ui/ScrollArea'
 import { useAction, useLoad } from '../../hooks/useAsync'
 import { repository, request, type PreviewInfo, type PreviewSnapshot } from '../../services/api'
 
@@ -16,14 +17,18 @@ export function PreviewDialog({ onClose }: { onClose: () => void }) {
   const working = phase === 'starting' || phase === 'running' || phase === 'installing'
   const nodeDownload = local.pending === '安装便携 Node.js'
   const progress = events.progress.node
+  const refreshStatus = status.reload
+  const onPhaseChanged = useEffectEvent((currentPhase: typeof phase, restartRequested: boolean) => {
+    if (currentPhase === 'installed') info.reload()
+    if (currentPhase === 'stopped' && restartRequested) { setRestart(false); void start(false) }
+  })
 
   useEffect(() => {
-    const timer = window.setInterval(status.reload, 750)
+    const timer = window.setInterval(refreshStatus, 750)
     return () => window.clearInterval(timer)
-  }, [])
+  }, [refreshStatus])
   useEffect(() => {
-    if (phase === 'installed') info.reload()
-    if (phase === 'stopped' && restart) { setRestart(false); void start(false) }
+    onPhaseChanged(phase, restart)
   }, [phase, restart])
 
   async function start(install: boolean) {
@@ -66,7 +71,9 @@ export function PreviewDialog({ onClose }: { onClose: () => void }) {
       </>}
       {(working || status.data?.logs.length) ? <div className="preview-output">
         <div className="section-top"><h3><Terminal size={16} />运行日志</h3>{phase === 'running' && <code>{status.data?.url}</code>}</div>
-        <pre className="log" aria-label="预览进程日志">{status.data?.logs.join('\n') || '正在等待输出…'}</pre>
+        <ScrollArea label="预览进程日志" className="preview-log" horizontal>
+          <pre className="log">{status.data?.logs.join('\n') || '正在等待输出…'}</pre>
+        </ScrollArea>
       </div> : null}
       <footer className="modal-actions">
         <Button onClick={onClose}>关闭面板</Button>

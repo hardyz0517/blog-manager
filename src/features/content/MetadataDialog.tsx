@@ -6,6 +6,7 @@ import { useApp } from '../../app/context'
 import { useAction, useLoad } from '../../hooks/useAsync'
 import { repository, type Entry, type Kind, type Metadata } from '../../services/api'
 import { updateYaml } from './metadata'
+import { ConfirmDialog } from '../../components/ui/ConfirmDialog'
 
 const modes = [{ id: 'fields', label: '字段' }, { id: 'yaml', label: 'YAML 源文' }] as const
 
@@ -61,7 +62,7 @@ function Editor({ entry, kind, data, onClose, reloadMetadata }: { entry: Entry; 
       <Button disabled={!!local.pending} onClick={() => void local.run('定位文件', () => call('reveal'))}><FolderOpen size={15} />定位文件</Button>
       {!dirty && <Segments choices={modes} value={mode} label="编辑元数据的方式" onChange={selectMode} />}
     </div>
-    <Message>{local.error}</Message><Message tone="notice">{notice}</Message>
+    <Message>{!remove && local.error}</Message><Message tone="notice">{notice}</Message>
     {mode === 'yaml'
       ? <Field label="Front Matter"><textarea spellCheck={false} className="code-input" rows={10} value={yaml} onChange={event => setYaml(event.target.value)} /></Field>
       : <>
@@ -70,8 +71,8 @@ function Editor({ entry, kind, data, onClose, reloadMetadata }: { entry: Entry; 
         <Field label="日期"><input value={fields.date} onChange={event => setFields({ ...fields, date: event.target.value })} /></Field>
         {kind !== 'moments' && <label className="checkbox"><input type="checkbox" checked={fields.draft} onChange={event => setFields({ ...fields, draft: event.target.checked })} />草稿</label>}
       </>}
-    {remove && <div className="confirm-box"><p>将 <strong>{path}</strong> 移至 Windows 回收站？</p>
-      <div className="actions"><Button onClick={() => confirmRemove(false)}>取消</Button><Button variant="danger" disabled={!!local.pending} onClick={() => void deleteFile()}>移至回收站</Button></div></div>}
+    {remove && <ConfirmDialog title="删除文件" description={<>将 <strong>{path}</strong> 移至 Windows 回收站？</>}
+      confirm="移至回收站" onClose={() => confirmRemove(false)} onConfirm={() => void deleteFile()} pending={!!local.pending} error={local.error} />}
     <footer className="modal-actions">
       <Button variant="plain" className="text-error" disabled={!!local.pending || remove} onClick={() => confirmRemove(true)}><Trash2 size={15} />删除</Button>
       <Button onClick={onClose}>关闭</Button>

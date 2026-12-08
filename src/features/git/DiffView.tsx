@@ -1,6 +1,7 @@
 import { useMemo, useState } from 'react'
 import { Diff, Hunk, markEdits, parseDiff, tokenize } from 'react-diff-view'
 import { Empty, Message, Pending, Segments } from '../../components/ui'
+import { ScrollArea } from '../../components/ui/ScrollArea'
 import { useLoad } from '../../hooks/useAsync'
 import { baseName, repository, type Change, type Layer, type Patch, type Review } from '../../services/api'
 
@@ -28,7 +29,7 @@ export function FileLabel({ file, paths = true }: { file: Change; paths?: boolea
     <span className="file-label"><strong title={file.path}>{baseName(file.path)}</strong>{paths && <small title={file.oldPath ? `${file.oldPath} → ${file.path}` : file.path}>
       {file.oldPath ? `${file.oldPath} → ${file.path}` : file.path}
     </small>}</span>
-    {(added > 0 || deleted > 0) && <span className="line-stats">{added > 0 && <span>+{added}</span>}{deleted > 0 && <span>−{deleted}</span>}</span>}
+    {(added > 0 || deleted > 0) && <span className="line-stats">{added > 0 && <span className="text-success">+{added}</span>}{deleted > 0 && <span className="text-error">−{deleted}</span>}</span>}
   </>
 }
 
@@ -39,9 +40,9 @@ export function DiffView({ root, file, revision = 0, commit, review, mode, onMod
   const available = commit || review ? ['index'] as Layer[] : layers(file)
   const [chosen, setChosen] = useState<Layer>(available[0] ?? 'worktree')
   const layer = available.includes(chosen) ? chosen : available[0] ?? 'worktree'
-  const key = `${root}:${file.path}:${revision}:${layer}:${commit ?? review?.tree ?? ''}`
+  const key = JSON.stringify([root, file.path, layer, commit ?? review?.tree])
   const oldPath = layer === 'worktree' && !['R', 'C'].includes(file.worktree) ? null : file.oldPath
-  const patch = useLoad(key, () => repository<Patch>(root, 'diff', { path: file.path, oldPath, layer, commit, review }))
+  const patch = useLoad(key, () => repository<Patch>(root, 'diff', { path: file.path, oldPath, layer, commit, review }), revision)
   const parsed = useMemo(() => {
     if (!patch.data?.text) return { files: [], error: false }
     try {
@@ -60,9 +61,9 @@ export function DiffView({ root, file, revision = 0, commit, review, mode, onMod
     </header>
     {!commit && !review && <div className="diff-layers"><Segments label="差异范围" choices={available.map(id => ({ id, label: labels[id] }))} value={layer} onChange={setChosen} />
       <span className="muted">{{ index: 'HEAD → Index', worktree: 'Index → Working Tree', untracked: '新增文件' }[layer]}</span></div>}
-    <div className="diff-scroll">
+    <ScrollArea className="diff-scroll" label="文件差异" horizontal>
       <Message>{patch.error}</Message>
-      {patch.loading ? <Pending label="加载文件差异…" /> : patch.data?.notice ? <>
+      {patch.loading && !patch.data ? <Pending label="加载文件差异…" /> : patch.data?.notice ? <>
         <Empty title={patch.data.notice} />
         {(patch.data.before || patch.data.after) && <div className="image-diff">
           {patch.data.before && <figure><figcaption>修改前</figcaption><img src={patch.data.before} alt="修改前的图片" /></figure>}
@@ -74,6 +75,6 @@ export function DiffView({ root, file, revision = 0, commit, review, mode, onMod
             {hunks => hunks.map(hunk => <Hunk key={hunk.content} hunk={hunk} />)}
           </Diff>
         ) : !patch.error && <Empty title="没有文本行变化">{patch.data?.text && <code className="diff-meta">{patch.data.text}</code>}</Empty>}
-    </div>
+    </ScrollArea>
   </div>
 }

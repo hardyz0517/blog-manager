@@ -1,7 +1,7 @@
 import { getCurrentWebview } from '@tauri-apps/api/webview'
 import { open } from '@tauri-apps/plugin-dialog'
 import { Clipboard, FileImage, FolderOpen, Upload } from 'lucide-react'
-import { useEffect, useState } from 'react'
+import { useEffect, useEffectEvent, useState } from 'react'
 import { useApp } from '../../app/context'
 import { Button, Message, Modal } from '../../components/ui'
 import { useAction } from '../../hooks/useAsync'
@@ -24,14 +24,15 @@ export function ImagesDialog({ kind, onClose }: { kind: Kind; onClose: () => voi
     reload()
   }
 
+  const importDrop = useEffectEvent(importFiles)
   useEffect(() => {
     const unlisten = getCurrentWebview().onDragDropEvent(({ payload }) => {
       if (payload.type === 'enter' || payload.type === 'over') setHover(true)
       if (payload.type === 'leave' || payload.type === 'drop') setHover(false)
-      if (payload.type === 'drop') void importFiles(payload.paths)
+      if (payload.type === 'drop') void importDrop(payload.paths)
     })
     return () => { unlisten.then(stop => stop()).catch(() => {}) }
-  }, [kind, repo?.root])
+  }, [])
 
   async function pick() {
     const list = await open({ multiple: true, filters: [{ name: '图片', extensions: ['png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp', 'ico'] }] })

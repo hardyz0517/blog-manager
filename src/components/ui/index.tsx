@@ -1,20 +1,33 @@
 import * as Dialog from '@radix-ui/react-dialog'
-import { CircleAlert, LoaderCircle, X } from 'lucide-react'
-import { useRef, useState, type ButtonHTMLAttributes, type ReactNode } from 'react'
+import * as Tooltip from '@radix-ui/react-tooltip'
+import { CheckCircle2, CircleAlert, LoaderCircle, X } from 'lucide-react'
+import { useRef, useState, type ComponentPropsWithRef, type ReactNode } from 'react'
+import { ScrollArea } from './ScrollArea'
 
-type ButtonProps = ButtonHTMLAttributes<HTMLButtonElement> & { variant?: 'primary' | 'secondary' | 'plain' | 'danger' }
+type ButtonProps = ComponentPropsWithRef<'button'> & { variant?: 'primary' | 'secondary' | 'outline' | 'plain' | 'danger' }
 export function Button({ variant = 'secondary', className = '', type = 'button', ...props }: ButtonProps) {
   return <button type={type} className={`button button--${variant} ${className}`} {...props} />
 }
 
-export function IconButton({ label, children, ...props }: ButtonProps & { label: string }) {
-  return <Button variant="plain" className="icon-button" aria-label={label} title={label} {...props}>{children}</Button>
+export function IconButton({ label, children, className = '', ...props }: ButtonProps & { label: string }) {
+  const button = <Button variant="plain" className={`icon-button ${className}`} aria-label={label} {...props}>{children}</Button>
+  if (props.disabled || props['aria-haspopup'] || props['aria-expanded'] !== undefined) return button
+  return <Tooltip.Root>
+    <Tooltip.Trigger asChild>{button}</Tooltip.Trigger>
+    <Tooltip.Portal><Tooltip.Content className="tooltip" sideOffset={6} collisionPadding={8}>{label}</Tooltip.Content></Tooltip.Portal>
+  </Tooltip.Root>
 }
 
 export function Message({ children, tone = 'error' }: { children?: ReactNode; tone?: 'error' | 'notice' }) {
   if (!children) return null
   return <div role={tone === 'error' ? 'alert' : 'status'} className={`message message--${tone}`}>
-    {tone === 'error' && <CircleAlert size={16} />}<span>{children}</span>
+    {tone === 'error' ? <CircleAlert size={16} /> : <CheckCircle2 size={16} />}<span>{children}</span>
+  </div>
+}
+
+export function Skeleton({ label, rows = 3 }: { label: string; rows?: number }) {
+  return <div className="skeleton" role="status" aria-label={label}>
+    {Array.from({ length: rows }, (_, index) => <div key={index} aria-hidden><i /><span /></div>)}
   </div>
 }
 
@@ -33,10 +46,10 @@ export function Modal({ title, description, onClose, children, wide = false }: {
     <Dialog.Portal>
       <Dialog.Overlay className="modal-overlay" />
       <Dialog.Content className={`modal ${wide ? 'modal--wide' : ''}`} aria-describedby={description ? undefined : 'modal-assist'}>
-        <div className="modal-heading"><div><Dialog.Title>{title}</Dialog.Title>
-          <Dialog.Description id={description ? undefined : 'modal-assist'} className={description ? 'muted' : 'sr-only'}>{description ?? title}</Dialog.Description>
-        </div><Dialog.Close asChild><IconButton label="关闭"><X size={17} /></IconButton></Dialog.Close></div>
-        {children}
+        <div className="modal-heading"><div><Dialog.Title title={title}>{title}</Dialog.Title>
+          </div><Dialog.Close asChild><IconButton label="关闭"><X size={17} /></IconButton></Dialog.Close></div>
+        <Dialog.Description id={description ? undefined : 'modal-assist'} title={description} className={description ? 'modal-description' : 'sr-only'}>{description ?? title}</Dialog.Description>
+        <ScrollArea className="modal-body" label={title}>{children}</ScrollArea>
       </Dialog.Content>
     </Dialog.Portal>
   </Dialog.Root>
@@ -54,11 +67,11 @@ export function Segments<T extends string>({ choices, value, onChange, label }: 
   </div>
 }
 
-export function Split({ left, right, initial = 330, label }: { left: ReactNode; right: ReactNode; initial?: number; label: string }) {
+export function Split({ left, right, initial = 294, label }: { left: ReactNode; right: ReactNode; initial?: number; label: string }) {
   const [width, setWidth] = useState(initial)
   const container = useRef<HTMLDivElement>(null)
-  const resize = (value: number) => setWidth(Math.max(200, Math.min(Math.max(220, (container.current?.clientWidth ?? 1000) - 300), value)))
-  return <div ref={container} className="split" style={{ gridTemplateColumns: `minmax(185px, min(${width}px, calc(100% - 285px))) 7px minmax(0, 1fr)` }}>
+  const resize = (value: number) => setWidth(Math.max(148, Math.min((container.current?.clientWidth ?? 1000) * .56, value)))
+  return <div ref={container} className="split" style={{ gridTemplateColumns: `minmax(0, min(${width}px, 56%)) 7px minmax(0, 1fr)` }}>
     <div className="split-pane">{left}</div>
     <div className="split-handle" tabIndex={0} role="separator" aria-label={label} aria-orientation="vertical"
       onKeyDown={event => {

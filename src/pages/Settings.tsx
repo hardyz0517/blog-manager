@@ -1,21 +1,63 @@
 import { open } from '@tauri-apps/plugin-dialog'
-import { ArrowUpRight, Download, FolderOpen, FolderPlus, Github, HardDrive, Link2, Monitor, Network, RefreshCw, Save, UserRound } from 'lucide-react'
-import { useEffect, useState } from 'react'
+import * as Tabs from '@radix-ui/react-tabs'
+import * as Collapsible from '@radix-ui/react-collapsible'
+import { ArrowUpRight, ChevronRight, Download, ExternalLink, FolderOpen, FolderPlus, Github, Link2, Network, RefreshCw, Save, Unlink } from 'lucide-react'
+import { useState } from 'react'
 import { useApp } from '../app/context'
 import { Button, Empty, Field, IconButton, Message, Modal, Pending, Segments } from '../components/ui'
+import { Select } from '../components/ui/Select'
+import { ScrollArea } from '../components/ui/ScrollArea'
+import { ActionMenu } from '../components/ui/Menu'
+import { ConfirmDialog } from '../components/ui/ConfirmDialog'
 import { useAction, useLoad } from '../hooks/useAsync'
-import { baseName, displayPath, errorText, repository, request, type Auth, type Diagnostics, type Identity, type Proxy, type Settings, type Theme, type Tool } from '../services/api'
+import { baseName, displayPath, repository, request, type Auth, type Diagnostics, type Identity, type Proxy, type Settings, type Theme, type Tool } from '../services/api'
 
 const themes = [{ id: 'light', label: '浅色' }, { id: 'dark', label: '深色' }, { id: 'system', label: '跟随系统' }] as const
+const proxyModes = [
+  { value: 'system', label: '跟随系统' },
+  { value: 'direct', label: '直连' },
+  { value: 'http', label: 'HTTP' },
+  { value: 'socks5', label: 'SOCKS5' },
+] as const
+const panels = [
+  { id: 'general', name: '常规' },
+  { id: 'repositories', name: '仓库' },
+  { id: 'network', name: '网络' },
+  { id: 'tools', name: '开发工具' },
+  { id: 'github', name: 'GitHub' },
+] as const
+type Panel = typeof panels[number]['id']
 
 export function SettingsPage() {
+  const { repo } = useApp()
+  const [panel, setPanel] = useState<Panel | null>(null)
+  const [visited, setVisited] = useState<Panel[]>([])
   return <div className="page settings-page">
     <header className="page-header"><h1>设置</h1></header>
-    <RepositorySettings />
-    <Preferences />
-    <ToolsSettings />
-    <AccountSettings />
+    <Tabs.Root className="settings-layout" orientation="vertical" value={panel ?? (repo ? 'general' : 'repositories')}
+      onValueChange={value => {
+        const match = panels.find(item => item.id === value)
+        if (!match) return
+        setPanel(match.id)
+        setVisited(previous => previous.includes(match.id) ? previous : [...previous, match.id])
+      }}>
+      <Tabs.List className="settings-tabs" aria-label="设置分类">
+        {panels.map(({ id, name }) => <Tabs.Trigger key={id} value={id}>{name}</Tabs.Trigger>)}
+      </Tabs.List>
+      <div className="settings-panels">
+        <Preferences />
+        <SettingsPanel id="repositories"><RepositorySettings /></SettingsPanel>
+        <SettingsPanel id="tools">{visited.includes('tools') && <ToolsSettings />}</SettingsPanel>
+        <SettingsPanel id="github">{visited.includes('github') && <AccountSettings />}</SettingsPanel>
+      </div>
+    </Tabs.Root>
   </div>
+}
+
+function SettingsPanel({ id, children }: { id: Panel; children: React.ReactNode }) {
+  return <Tabs.Content value={id} forceMount className="settings-panel" tabIndex={-1}>
+    <ScrollArea label={panels.find(panel => panel.id === id)!.name}>{children}</ScrollArea>
+  </Tabs.Content>
 }
 
 function RepositorySettings() {
@@ -31,20 +73,22 @@ function RepositorySettings() {
   }
 
   return <section className="settings-group">
-    <div className="section-top"><div><h2><FolderOpen size={18} />博客仓库</h2><p>绑定本机工作副本，或从 HTTPS 地址克隆。</p></div>
-      <div className="actions"><Button disabled={!!action.pending} onClick={() => setCloning(true)}><Link2 size={15} />克隆仓库</Button>
+    <div className="section-top"><div><h2>博客仓库</h2><p>管理本机工作副本。</p></div>
+      <div className="actions"><Button variant="outline" disabled={!!action.pending} onClick={() => setCloning(true)}><Link2 size={15} />克隆仓库</Button>
         <Button variant="primary" disabled={!!action.pending} onClick={() => void bind()}><FolderPlus size={16} />绑定本地仓库</Button></div></div>
     <div className="settings-rows">
       {!settings.repositories.length && <Empty title="暂无已绑定仓库" />}
       {settings.repositories.map(item => <div className="settings-row" key={item.root}>
-        <div><strong>{item.name}{item.root === repo?.root && <small className="badge">当前</small>}</strong><small>{displayPath(item.root)}</small></div>
+        <div><strong title={item.name}>{item.name}{item.root === repo?.root && <span className="badge">当前</span>}</strong><small title={displayPath(item.root)}>{displayPath(item.root)}</small></div>
         <div className="actions">
           <Button variant="plain" title="打开本地目录" onClick={() => void action.run('打开目录', () => repository(item.root, 'reveal'))}><FolderOpen size={15} />打开目录</Button>
-          <Button variant="plain" onClick={() => void action.run('打开编辑器', () => repository(item.root, 'openEditor'))}>编辑器<ArrowUpRight size={13} /></Button>
-          <Button variant="plain" disabled={!!action.pending} onClick={async () => {
-            const value = await action.run('解绑仓库', () => request<Settings>('unbind', { root: item.root }))
-            if (value) { saveSettings(value); reload() }
-          }}>解绑</Button>
+          <ActionMenu label={`${item.name} 的仓库操作`} items={[
+            { label: '在编辑器中打开', icon: <ExternalLink size={15} />, onSelect: () => void action.run('打开编辑器', () => repository(item.root, 'openEditor')) },
+            { label: '解绑仓库', icon: <Unlink size={15} />, disabled: !!action.pending, onSelect: async () => {
+              const value = await action.run('解绑仓库', () => request<Settings>('unbind', { root: item.root }))
+              if (value) { saveSettings(value); reload() }
+            } },
+          ]} />
         </div>
       </div>)}
     </div>
@@ -89,41 +133,56 @@ function Preferences() {
   const [diagnosis, setDiagnosis] = useState<Diagnostics>()
   const local = useAction()
   const custom = proxy.mode === 'http' || proxy.mode === 'socks5'
-  const dirty = theme !== settings.theme || editor !== settings.editor || JSON.stringify(proxy) !== JSON.stringify(settings.proxy)
+  const generalDirty = theme !== settings.theme || editor !== settings.editor
+  const networkDirty = proxy.mode !== settings.proxy.mode || proxy.host !== settings.proxy.host || proxy.port !== settings.proxy.port
 
-  async function save() {
-    const value = await local.run('保存偏好设置', () => request<Settings>('preferences', { theme, proxy, editor }), '偏好设置已保存')
+  async function save(network: boolean) {
+    const payload = network ? { theme: settings.theme, editor: settings.editor, proxy } : { theme, editor, proxy: settings.proxy }
+    const value = await local.run('保存偏好设置', () => request<Settings>('preferences', payload), '偏好设置已保存')
     if (value) saveSettings(value)
   }
 
-  return <section className="settings-group">
-    <div className="section-top"><div><h2><Monitor size={18} />外观、编辑器与网络</h2><p>代理作用于 BlogManager 启动的网络进程。</p></div>
-      <Button disabled={!dirty || !!local.pending} onClick={() => void save()}><Save size={16} />保存偏好</Button></div>
-    <div className="form-stack settings-rows settings-form">
+  return <>
+    <SettingsPanel id="general"><section className="settings-group">
+      <div className="section-top"><h2>常规</h2>
+        <Button disabled={!generalDirty || !!local.pending} onClick={() => void save(false)}><Save size={15} />保存</Button></div>
+      <div className="settings-rows">
       <div className="settings-row"><strong>界面外观</strong><Segments choices={themes} value={theme} label="界面外观" onChange={setTheme} /></div>
-      <Field label="外部编辑器"><div className="actions"><input value={editor} onChange={event => setEditor(event.target.value)} placeholder="自动查找 VS Code" />
+      <div className="settings-row"><div><strong>外部编辑器</strong><small>默认自动查找 VS Code。</small></div>
+        <div className="actions setting-editor"><input aria-label="外部编辑器路径" title={editor || undefined} value={editor} onChange={event => setEditor(event.target.value)} placeholder="自动查找 VS Code" />
         <Button onClick={() => void local.run('选择编辑器', async () => {
           const path = await open({ filters: [{ name: 'Windows 可执行文件', extensions: ['exe'] }] })
           if (typeof path === 'string') setEditor(path)
-        })}>选择 EXE</Button></div></Field>
-      <div className="form-grid proxy-form">
-        <Field label="代理模式"><select value={proxy.mode} onChange={event => { setProxy({ ...proxy, mode: event.target.value as Proxy['mode'] }); setDiagnosis(undefined) }}>
-          <option value="system">跟随系统</option><option value="direct">直连</option><option value="http">HTTP</option><option value="socks5">SOCKS5</option>
-        </select></Field>
-        {custom && <><Field label="代理主机"><input value={proxy.host} onChange={event => setProxy({ ...proxy, host: event.target.value })} placeholder="127.0.0.1" /></Field>
-          <Field label="代理端口"><input type="number" min={1} max={65535} value={proxy.port || ''} onChange={event => setProxy({ ...proxy, port: Math.max(0, Math.min(65535, Number(event.target.value))) })} /></Field></>}
+        })}>选择 EXE</Button></div></div>
+      </div>
+      <Message>{local.error}</Message><Message tone="notice">{local.notice}</Message>
+    </section></SettingsPanel>
+    <SettingsPanel id="network"><section className="settings-group">
+      <div className="section-top"><div><h2>网络</h2><p>代理用于 BlogManager 启动的网络进程。</p></div>
+        <Button disabled={!networkDirty || !!local.pending} onClick={() => void save(true)}><Save size={15} />保存</Button></div>
+      <div className="settings-rows">
+      <div className="settings-row"><strong>代理模式</strong><div className="setting-control">
+        <Select label="代理模式" value={proxy.mode} options={proxyModes} onChange={mode => {
+          setProxy({ ...proxy, mode })
+          setDiagnosis(undefined)
+        }} />
+      </div></div>
+      {custom && <div className="settings-row"><strong>代理地址</strong><div className="form-grid proxy-form setting-control"><Field label="代理主机"><input value={proxy.host} onChange={event => setProxy({ ...proxy, host: event.target.value })} placeholder="127.0.0.1" /></Field>
+          <Field label="代理端口"><input type="number" min={1} max={65535} value={proxy.port || ''} onChange={event => setProxy({ ...proxy, port: Math.max(0, Math.min(65535, Number(event.target.value))) })} /></Field>
+      </div></div>}
       </div>
       {proxy.mode === 'socks5' && <p className="muted">SOCKS5 适用于 Git 和工具下载器。gh 和 npm 请使用系统、直连或 HTTP 模式。</p>}
-      <div><Button disabled={dirty || !!local.pending} onClick={() => void local.run('正在测试 GitHub 连通性', async () => {
+      <div className="settings-row"><div><strong>GitHub 连通性</strong><small>{networkDirty ? '保存代理设置后可以测试。' : '分别测试 Git、GitHub CLI 和下载器。'}</small></div>
+      <Button disabled={networkDirty || !!local.pending} onClick={() => void local.run('正在测试 GitHub 连通性', async () => {
         setDiagnosis(await request<Diagnostics>('diagnose'))
-      })}><Network size={16} />{local.pending ?? '测试 GitHub 连通性'}</Button>{dirty && <small className="muted ml-3">保存设置后执行测试</small>}</div>
+      })}><Network size={16} />测试连接</Button></div>
       {diagnosis && <div className="diagnosis">{Object.entries(diagnosis).map(([name, result]) => <div key={name}>
         <strong>{({ git: 'Git', gh: 'GitHub CLI', download: '下载器' })[name as keyof Diagnostics]}</strong>
         <span className={result.ok ? 'text-success' : 'text-error'}>{result.ok ? '连接成功' : result.detail}</span>
       </div>)}</div>}
       <Message>{local.error}</Message><Message tone="notice">{local.notice}</Message>
-    </div>
-  </section>
+    </section></SettingsPanel>
+  </>
 }
 
 function ToolsSettings() {
@@ -141,14 +200,14 @@ function ToolsSettings() {
   }
 
   return <section className="settings-group">
-    <div className="section-top"><div><h2><HardDrive size={18} />开发工具</h2><p>按需下载官方 Windows 压缩包，校验 SHA-256 后解压到应用目录。</p></div>
+    <div className="section-top"><div><h2>开发工具</h2><p>缺少时可下载经 SHA-256 校验的官方发行包。</p></div>
       <IconButton label="重新检测工具" onClick={tools.reload}><RefreshCw size={16} /></IconButton></div>
     <div className="settings-rows">
       <Message>{tools.error || local.error}</Message>
       {tools.loading && !tools.data && <Pending />}
       {tools.data?.map(tool => <div className="settings-row" key={tool.name}>
         <div><strong>{{ git: 'Git', gh: 'GitHub CLI', node: 'Node.js', npm: 'npm', WebView2: 'WebView2' }[tool.name] ?? tool.name}{tool.version && <code>{tool.version}</code>}</strong>
-          <small title={tool.path ?? undefined}>{tool.path ?? tool.error ?? 'Windows 运行时'}</small></div>
+          <small title={tool.path ?? undefined}>{tool.path ? `${/[\\/]tools[\\/](git|gh|node)[\\/]/i.test(tool.path) ? '应用目录' : '系统路径'} · ${tool.path}` : tool.error ?? 'Windows 运行时'}</small></div>
         {!tool.version && ['git', 'gh', 'node'].includes(tool.name) && <Button disabled={!!job} onClick={() => void install(tool.name)}><Download size={16} />下载安装</Button>}
       </div>)}
       {job && <div className="settings-row download-progress"><div><strong>{progress ? progress.detail : '正在准备…'}</strong>
@@ -173,7 +232,7 @@ function AccountSettings() {
   }
 
   return <section className="settings-group">
-    <div className="section-top"><div><h2><UserRound size={18} />GitHub 与提交者</h2><p>使用 GitHub CLI 的 Windows 凭据存储完成 HTTPS 推送。</p></div>
+    <div className="section-top"><div><h2>GitHub 与提交者</h2><p>通过 GitHub CLI 管理 HTTPS 推送凭据。</p></div>
       <IconButton label="刷新 GitHub 登录状态" onClick={auth.reload}><RefreshCw size={16} /></IconButton></div>
     <div className="settings-rows">
       <div className="settings-row"><div><strong><Github size={16} />{auth.data?.account ?? 'GitHub'}</strong>
@@ -185,18 +244,20 @@ function AccountSettings() {
       </div>
       {deviceCode && <div className="device-code"><span>在 GitHub 设备授权页输入</span><strong>{deviceCode}</strong><Button onClick={() => request('openUrl', { url: 'https://github.com/login/device' }).catch(() => {})}>打开授权页<ArrowUpRight size={14} /></Button></div>}
       {local.pending && <Pending label={local.pending} />}
-      {(auth.error || auth.data?.error) && !auth.loading && <details className="diagnostic-detail"><summary>查看登录诊断</summary><pre>{auth.error || auth.data?.error}</pre></details>}
+      {(auth.error || auth.data?.error) && !auth.loading && <Collapsible.Root className="diagnostic-detail">
+        <Collapsible.Trigger className="disclosure-trigger"><ChevronRight size={14} />查看登录诊断</Collapsible.Trigger>
+        <Collapsible.Content className="disclosure-content"><pre>{auth.error || auth.data?.error}</pre></Collapsible.Content>
+      </Collapsible.Root>}
       <Message>{local.error}</Message><Message tone="notice">{local.notice}</Message>
       {identity.error && <Message>{identity.error}</Message>}
       {repo && identity.data && <CommitIdentity key={repo.root} root={repo.root} data={identity.data} />}
     </div>
-    {logout && <Modal title="清理 GitHub CLI 凭据" description="退出当前 GitHub CLI 账号会影响使用同一账号的本机终端和 Git 客户端。" onClose={() => confirmLogout(false)}>
-      <footer className="modal-actions"><Button onClick={() => confirmLogout(false)}>取消</Button><Button variant="danger" onClick={async () => {
+    {logout && <ConfirmDialog title="清理 GitHub CLI 凭据" description="退出当前 GitHub CLI 账号会影响使用同一账号的本机终端和 Git 客户端。"
+      confirm="退出当前账号" onClose={() => confirmLogout(false)} onConfirm={async () => {
         confirmLogout(false)
         await local.run('正在清理凭据', () => request('logout'), '已退出 GitHub CLI')
         auth.reload()
-      }}>退出当前账号</Button></footer>
-    </Modal>}
+      }} />}
   </section>
 }
 

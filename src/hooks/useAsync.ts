@@ -1,27 +1,27 @@
-import { useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useEffectEvent, useRef, useState } from 'react'
 import { errorText, onProgress, type Progress } from '../services/api'
 
 type Result<T> = { data?: T; error?: string; loading: boolean }
 
-export function useLoad<T>(key: string | null, load: () => Promise<T>) {
+export function useLoad<T>(key: string | null, load: () => Promise<T>, refresh = 0) {
   const [result, setResult] = useState<Result<T> & { key: string | null }>({ key: null, loading: false })
   const [revision, setRevision] = useState(0)
-  const current = useRef(load)
-  current.current = load
+  const fetch = useEffectEvent(load)
+  const reload = useCallback(() => setRevision(n => n + 1), [])
   useEffect(() => {
     if (key === null) return
     let disposed = false
     setResult(previous => ({ key, loading: true, data: previous.key === key ? previous.data : undefined }))
-    current.current().then(
+    fetch().then(
       data => { if (!disposed) setResult({ key, data, loading: false }) },
       error => {
         if (!disposed) setResult(previous => ({ key, data: previous.data, error: errorText(error), loading: false }))
       },
     )
     return () => { disposed = true }
-  }, [key, revision])
+  }, [key, revision, refresh])
   const view = result.key === key ? result : { loading: key !== null, data: undefined, error: undefined }
-  return { ...view, reload: () => setRevision(n => n + 1) }
+  return { ...view, reload }
 }
 
 export function useAction() {

@@ -1,12 +1,15 @@
-import { ChevronDown, ChevronRight, FileImage, FileText, Folder, FolderPlus, Plus, RefreshCw, Search } from 'lucide-react'
-import { useEffect, useMemo, useState } from 'react'
+import * as Collapsible from '@radix-ui/react-collapsible'
+import { ChevronRight, FileImage, FilePenLine, FileText, Folder, FolderOpen, FolderPlus, Plus, RefreshCw, Search } from 'lucide-react'
+import { useMemo, useState } from 'react'
 import { useApp } from '../app/context'
-import { Button, Empty, Field, IconButton, Message, Modal, Pending, Segments } from '../components/ui'
+import { Button, Empty, Field, IconButton, Message, Modal, Segments, Skeleton, Split } from '../components/ui'
+import { ScrollArea } from '../components/ui/ScrollArea'
+import { ActionMenu } from '../components/ui/Menu'
 import { ImagesDialog } from '../features/content/ImagesDialog'
 import { MetadataDialog } from '../features/content/MetadataDialog'
 import { filterEntries } from '../features/content/metadata'
 import { useAction, useLoad } from '../hooks/useAsync'
-import { baseName, kindLabel, repository, when, type Catalog, type Entry, type Kind } from '../services/api'
+import { baseName, kindLabel, repository, when, type Catalog, type Kind } from '../services/api'
 
 const tabs = [{ id: 'blog', label: 'Blog' }, { id: 'docs', label: 'Docs' }, { id: 'moments', label: 'Moments' }] as const
 
@@ -18,24 +21,19 @@ export function Content() {
 }
 
 function Library({ root, kind }: { root: string; kind: Kind }) {
-  const { location, go, create, profile, revision, reload } = useApp()
+  const { location, go, create, profile, revision, reload, action } = useApp()
   const [search, setSearch] = useState('')
   const [directory, setDirectory] = useState('')
   const [images, setImages] = useState(false)
   const [adding, setAdding] = useState(false)
-  const [editing, setEditing] = useState<Entry>()
-  const catalog = useLoad(`${root}:${kind}:${revision}`, () => repository<Catalog>(root, 'catalog', { kind }))
+  const [editing, setEditing] = useState<string>()
+  const catalog = useLoad(`${root}:${kind}`, () => repository<Catalog>(root, 'catalog', { kind }), revision)
   const base = profile?.[kind].directory ?? kind
-  const directories = catalog.data?.directories ?? []
+  const directories = catalog.data?.directories
   const available = useMemo(() => catalog.data ? filterEntries(catalog.data.entries, directory, search, catalog.data.tags) : [], [catalog.data, directory, search])
-  const tree = useMemo(() => buildTree(base, directories), [base, directories])
+  const tree = useMemo(() => buildTree(base, directories ?? []), [base, directories])
 
-  useEffect(() => {
-    if (!location.path || !catalog.data) return
-    const entry = catalog.data.entries.find(item => item.path === location.path)
-    if (entry) setEditing(entry)
-    go({ page: 'content', kind })
-  }, [location.path, catalog.data])
+  const entry = catalog.data?.entries.find(item => item.path === (editing ?? location.path))
 
   return <div className="page pane-page">
     <header className="page-header">
@@ -51,28 +49,37 @@ function Library({ root, kind }: { root: string; kind: Kind }) {
       <label className="search"><Search size={16} /><input aria-label="搜索内容" placeholder="搜索标题、路径、标签" value={search} onChange={event => setSearch(event.target.value)} /></label>
     </div>
     <Message>{catalog.error}</Message>
-    <div className="content-grid">
-      <section className="surface tree-pane">
+    <Split label="调整内容目录宽度" initial={224}
+      left={<section className="tree-pane">
         <header className="pane-top"><strong>目录</strong>{kind !== 'moments' && <IconButton label="新建分类" disabled={!profile} onClick={() => setAdding(true)}><FolderPlus size={16} /></IconButton>}</header>
-        <Tree node={tree} selected={directory || base} select={setDirectory} root />
-      </section>
-      <section className="surface content-list">
-        <header className="pane-top"><strong>{directory || base}</strong><span className="muted">{available.length} 个文件</span></header>
-        {catalog.loading ? <Pending /> : available.length === 0 ? <Empty title={search ? '没有匹配的内容' : '此目录暂无内容'} /> :
-          available.map(item => <button key={item.path} className="content-row" onClick={() => setEditing(item)}>
-            <FileText size={17} />
-            <span><strong>{item.title}</strong><small>{item.path}</small></span>
-            {item.malformed && <span className="text-error">元数据异常</span>}
-            {item.draft && <span className="badge">草稿</span>}
-            <time>{when(item.updated)}</time><ChevronRight size={15} />
-          </button>)}
-      </section>
-    </div>
+        <ScrollArea label="内容目录"><Tree node={tree} selected={directory || base} select={setDirectory} root /></ScrollArea>
+      </section>}
+      right={<section className="content-list">
+        <header className="pane-top"><strong title={directory || base}>{directory || base}</strong><span className="muted">{available.length} 个文件</span></header>
+        <ScrollArea label="内容列表">{catalog.loading && !catalog.data ? <Skeleton label="加载内容列表" /> :
+          available.length === 0 ? <Empty title={search ? '没有匹配的内容' : '此目录暂无内容'} /> :
+          available.map(item => <div className="content-row" key={item.path}>
+            <button className="content-open" onClick={() => setEditing(item.path)}>
+              <FileText size={16} />
+              <span><strong title={item.title}>{item.title}</strong><small title={[item.path, ...item.labels].join(' · ')}>{item.path}{item.labels.length ? ` · ${item.labels.map(tag => catalog.data?.tags[tag] ?? tag).join('、')}` : ''}</small></span>
+              {item.malformed && <span className="text-error">元数据异常</span>}
+              {item.draft && <span className="badge">草稿</span>}
+              <time>{when(item.updated)}</time>
+            </button>
+            <ActionMenu label={`${item.title} 的文件操作`} items={[
+              { label: '在编辑器中打开', icon: <FilePenLine size={15} />, onSelect: () => void action.run('打开编辑器', () => repository(root, 'openEditor', { path: item.path })) },
+              { label: '定位文件', icon: <FolderOpen size={15} />, onSelect: () => void action.run('定位文件', () => repository(root, 'reveal', { path: item.path })) },
+            ]} />
+          </div>)}</ScrollArea>
+      </section>} />
     {adding && <CategoryDialog root={root} kind={kind} base={base} directory={directory} onClose={() => setAdding(false)} onCreated={name => {
       setAdding(false); setDirectory(`${base}/${name}`); reload()
     }} />}
     {images && <ImagesDialog kind={kind} onClose={() => setImages(false)} />}
-    {editing && <MetadataDialog key={editing.path} entry={editing} kind={kind} onClose={() => setEditing(undefined)} />}
+    {entry && <MetadataDialog key={entry.path} entry={entry} kind={kind} onClose={() => {
+      setEditing(undefined)
+      if (location.path) go({ page: 'content', kind })
+    }} />}
   </div>
 }
 
@@ -91,15 +98,17 @@ function buildTree(base: string, paths: string[]): Directory {
 
 function Tree({ node, selected, select, root = false }: { node: Directory; selected: string; select: (value: string) => void; root?: boolean }) {
   const [expand, expanded] = useState(root || selected.startsWith(node.path + '/'))
-  return <div className={root ? 'tree-root' : 'tree-node'}>
+  return <Collapsible.Root className={root ? 'tree-root' : 'tree-node'} open={expand} onOpenChange={expanded}>
     <div className={`tree-item ${selected === node.path ? 'selected' : ''}`}>
-      {!!node.children.length && <IconButton label={expand ? `折叠 ${node.name}` : `展开 ${node.name}`} aria-expanded={expand} onClick={() => expanded(!expand)}>
-        {expand ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
-      </IconButton>}
-      <button className="tree-name" title={node.path} onClick={() => { select(node.path); if (node.children.length) expanded(true) }}><Folder size={15} />{node.name}</button>
+      {!!node.children.length && <Collapsible.Trigger asChild><IconButton className="tree-toggle" label={expand ? `折叠 ${node.name}` : `展开 ${node.name}`}>
+        <ChevronRight size={13} />
+      </IconButton></Collapsible.Trigger>}
+      <button className="tree-name" title={node.path} aria-current={selected === node.path ? 'true' : undefined} onClick={() => { select(node.path); if (node.children.length) expanded(true) }}><Folder size={15} /><span>{node.name}</span></button>
     </div>
-    {expand && node.children.map(child => <Tree key={child.path} node={child} selected={selected} select={select} />)}
-  </div>
+    <Collapsible.Content className="disclosure-content">
+      {node.children.map(child => <Tree key={child.path} node={child} selected={selected} select={select} />)}
+    </Collapsible.Content>
+  </Collapsible.Root>
 }
 
 function CategoryDialog({ root, kind, base, directory, onClose, onCreated }: {

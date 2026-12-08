@@ -2,6 +2,7 @@ import { ExternalLink, FilePlus2 } from 'lucide-react'
 import { useState } from 'react'
 import { useApp } from '../../app/context'
 import { Button, Field, Message, Modal, Pending } from '../../components/ui'
+import { SelectField } from '../../components/ui/Select'
 import { useAction, useLoad } from '../../hooks/useAsync'
 import { kindLabel, repository, type Catalog, type Kind, type NewContent } from '../../services/api'
 
@@ -29,10 +30,11 @@ function Form({ kind, catalog, onClose }: { kind: Kind; catalog: Catalog; onClos
       tags: catalog.defaultTags[category] ?? [], draft: false, body: '' }
   })
   const set = <K extends keyof NewContent>(key: K, value: NewContent[K]) => setForm(form => ({ ...form, [key]: value }))
+  const ready = (moment || Boolean(form.title.trim())) && Boolean(form.date.trim()) && !local.pending
 
   async function submit(event: React.FormEvent) {
     event.preventDefault()
-    if (!repo) return
+    if (!repo || !ready) return
     const path = await local.run('正在创建内容', () => repository<string>(repo.root, 'create', { input: form }))
     if (!path) return
     onClose()
@@ -41,21 +43,20 @@ function Form({ kind, catalog, onClose }: { kind: Kind; catalog: Catalog; onClos
     if (openEditor) void action.run('打开编辑器', () => repository(repo.root, 'openEditor', { path }))
   }
 
-  return <form className="form-stack" onSubmit={event => void submit(event)}>
+  return <form className="form-stack" noValidate onSubmit={event => void submit(event)}>
     <Message>{local.error}</Message>
     <Field label={moment ? '标题（可选）' : '标题'}><input autoFocus required={!moment} value={form.title} maxLength={250} onChange={event => set('title', event.target.value)} /></Field>
     {!moment && <Field label="简短描述"><input value={form.description} onChange={event => set('description', event.target.value)} placeholder="默认使用标题" /></Field>}
     <div className="form-grid">
-      {!moment && <Field label="分类"><select value={form.category} onChange={event => {
-        const category = event.target.value
-        setForm(form => ({ ...form, category, tags: catalog.defaultTags[category] ?? [] }))
-      }}><option value="">目录根级</option>{catalog.categories.map(path => <option key={path}>{path}</option>)}</select></Field>}
+      {!moment && <SelectField label="分类" value={form.category}
+        onChange={category => setForm(form => ({ ...form, category, tags: catalog.defaultTags[category] ?? [] }))}
+        options={[{ value: '', label: '目录根级' }, ...catalog.categories.map(path => ({ value: path, label: path, title: path }))]} />}
       <Field label="日期与时区"><input required value={form.date} onChange={event => set('date', event.target.value)} spellCheck={false} /></Field>
       {!moment && <Field label="文件名" detail={`.${catalog.extension} · 同名时追加序号`}><input value={form.stem}
         onChange={event => set('stem', event.target.value)} placeholder={`${kind === 'blog' ? 'post' : 'note'}-${form.date.slice(0, 10)}`} /></Field>}
-      {kind === 'blog' && Object.keys(catalog.authors).length > 0 && <Field label="作者"><select value={form.authors[0] ?? ''} onChange={event => set('authors', event.target.value ? [event.target.value] : [])}>
-        <option value="">未指定</option>{Object.entries(catalog.authors).map(([id, label]) => <option key={id} value={id}>{label}</option>)}
-      </select></Field>}
+      {kind === 'blog' && Object.keys(catalog.authors).length > 0 && <SelectField label="作者" value={form.authors[0] ?? ''}
+        onChange={author => set('authors', author ? [author] : [])}
+        options={[{ value: '', label: '未指定' }, ...Object.entries(catalog.authors).map(([value, label]) => ({ value, label }))]} />}
     </div>
     {kind === 'blog' && Object.keys(catalog.tags).length > 0 && <fieldset className="tags-picker"><legend>标签</legend>
       {Object.entries(catalog.tags).map(([id, label]) => <label key={id} className="checkbox"><input type="checkbox" checked={form.tags.includes(id)}
@@ -68,6 +69,6 @@ function Form({ kind, catalog, onClose }: { kind: Kind; catalog: Catalog; onClos
     </div>
     {moment && form.draft && <p className="muted">草稿使用 <code>-draft.md</code> 文件名。准备发布时，在编辑器中移除 <code>-draft</code>。</p>}
     <footer className="modal-actions"><Button onClick={onClose} disabled={!!local.pending}>取消</Button>
-      <Button type="submit" variant="primary" disabled={!!local.pending}><FilePlus2 size={16} />{local.pending ?? '创建文件'}</Button></footer>
+      <Button type="submit" variant="primary" disabled={!ready}><FilePlus2 size={16} />{local.pending ?? '创建文件'}</Button></footer>
   </form>
 }

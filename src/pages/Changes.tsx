@@ -1,7 +1,8 @@
 import { ArrowDownToLine, ArrowRight, Check, GitCommitHorizontal, ListChecks, RefreshCw, Send } from 'lucide-react'
 import { useState } from 'react'
 import { useApp } from '../app/context'
-import { Button, Empty, Field, IconButton, Message, Modal, Pending, Split } from '../components/ui'
+import { Button, Empty, Field, IconButton, Message, Modal, Pending, Skeleton, Split } from '../components/ui'
+import { ScrollArea } from '../components/ui/ScrollArea'
 import { DiffView, FileLabel, staged } from '../features/git/DiffView'
 import { baseName, errorText, repository, type Change, type Review, type Status } from '../services/api'
 
@@ -23,6 +24,11 @@ function ChangesPane({ root }: { root: string }) {
   const list = status?.changes ?? []
   const file = list.find(file => file.path === selected) ?? list[0]
   const stagedFiles = list.filter(staged)
+  const groups = [
+    { title: '已暂存', files: stagedFiles },
+    { title: '未暂存', files: list.filter(item => !staged(item) && item.index !== '?') },
+    { title: '未跟踪', files: list.filter(item => item.index === '?') },
+  ]
   const blocked = !!status?.operation || list.some(file => file.conflict)
   const busy = !!action.pending
 
@@ -52,7 +58,7 @@ function ChangesPane({ root }: { root: string }) {
       setMessage('')
       if (publish) {
         try { await repository(root, 'pushReviewed', { sha: commit }) }
-        catch (error) { throw new Error(`本地提交 ${commit.slice(0, 8)} 已创建。推送失败，可点击「重试推送」。\n${errorText(error)}`) }
+        catch (error) { throw new Error(`本地提交 ${commit.slice(0, 8)} 已创建。推送失败，可点击「重试推送」。\n${errorText(error)}`, { cause: error }) }
       }
       return commit
     }, publish ? '已推送。可在工作台查看对应提交的部署状态。' : '本地提交已创建。')
@@ -80,15 +86,20 @@ function ChangesPane({ root }: { root: string }) {
     {blocked && <Message>仓库有冲突或 Git 操作正在进行，请先在外部 Git 客户端处理。</Message>}
     <Message>{statusError}</Message>
     <Split label="调整文件列表宽度"
-      left={<div className="pane-list surface">
+      left={<div className="pane-list">
         <header className="pane-top"><strong>修改文件</strong><span className="muted">勾选暂存</span></header>
-        {statusLoading && !list.length ? <Pending /> : list.length === 0 ? <Empty title="工作区没有更改" /> : list.map(item =>
+        <ScrollArea label="修改文件">
+        {statusLoading && !status ? <Skeleton label="加载 Git 更改" rows={4} /> : list.length === 0 ? <Empty title="工作区没有更改" /> : groups.filter(group => group.files.length).map(group =>
+          <section className="change-group" key={group.title}>
+          <h3>{group.title}<span>{group.files.length}</span></h3>
+          {group.files.map(item =>
           <div key={item.path} className={`change-row ${file?.path === item.path ? 'selected' : ''}`}>
             <input type="checkbox" aria-label={`暂存 ${item.path}`} checked={staged(item)} disabled={busy || blocked}
               onChange={event => void stage(item, event.target.checked)} />
             <button onClick={() => select(item.path)}><FileLabel file={item} />{staged(item) && item.worktree !== '.' && <span className="mixed" title="另有未暂存更改" />}</button>
-          </div>
+          </div>)}</section>
         )}
+        </ScrollArea>
         <div className="pane-list-footer">
           <span className="muted">发布目标</span><strong>{status?.publishBranch ?? '—'}</strong>
           <span className="muted">{status?.lastFetch ? `待拉取 ${status.behind ?? '—'} · 待推送 ${status.ahead ?? '—'}` : '尚未 Fetch'}</span>
@@ -99,7 +110,7 @@ function ChangesPane({ root }: { root: string }) {
           }}><ArrowDownToLine size={14} />Fetch</Button>
         </div>
       </div>}
-      right={<div className="surface diff-surface">
+      right={<div className="diff-surface">
         {file ? <DiffView key={file.path} root={root} file={file} revision={revision} mode={mode} onMode={setMode} /> :
           <Empty title="没有可查看的差异" action={<Button variant="plain" onClick={() => go({ page: 'content' })}>查看内容<ArrowRight size={14} /></Button>} />}
       </div>} />
@@ -120,11 +131,11 @@ function ReviewDialog({ root, data, message, setMessage, mode, setMode, onClose,
     <div className="review-meta"><Check size={15} />{status?.lastFetch ? `最近 Fetch 时，待拉取 ${status.behind ?? '—'} · 待推送 ${status.ahead ?? '—'}` : '尚未 Fetch，推送前会检查远端'}</div>
     <Message>{action.error}</Message>
     {action.pending && <Pending label={events.progress.git?.detail ?? action.pending} />}
-    <Split label="调整提交检查列表宽度" initial={245}
-      left={<div className="review-list surface">{data.files.map(item => <button key={item.path} className={`history-row ${item.path === path ? 'selected' : ''}`} onClick={() => setPath(item.path)}>
+    <div className="review-split"><Split label="调整提交检查列表宽度" initial={245}
+      left={<div className="review-list"><ScrollArea label="待提交文件">{data.files.map(item => <button key={item.path} className={`history-row ${item.path === path ? 'selected' : ''}`} onClick={() => setPath(item.path)}>
         <FileLabel file={item} />
-      </button>)}</div>}
-      right={<div className="surface diff-surface">{file && <DiffView key={file.path} root={root} file={file} review={data.review} mode={mode} onMode={setMode} />}</div>} />
+      </button>)}</ScrollArea></div>}
+      right={<div className="diff-surface">{file && <DiffView key={file.path} root={root} file={file} review={data.review} mode={mode} onMode={setMode} />}</div>} /></div>
     <Field label="提交说明"><textarea rows={2} value={message} onChange={event => setMessage(event.target.value)} placeholder={file ? `更新 ${baseName(file.path)}` : '描述这次修改'} /></Field>
     <footer className="modal-actions">
       <Button disabled={!!action.pending} onClick={onClose}>返回</Button>
