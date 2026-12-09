@@ -1,5 +1,5 @@
 import * as Tooltip from '@radix-ui/react-tooltip'
-import { ArrowUpRight, BookOpenText, CircleHelp, Files, FolderGit2, GitPullRequest, History, LayoutGrid, PanelLeftClose, PanelLeftOpen, Plus, Settings2, type LucideIcon } from 'lucide-react'
+import { ArrowUpRight, BookOpenText, CircleHelp, Files, FolderGit2, GitPullRequest, History, LayoutGrid, PanelLeftClose, PanelLeftOpen, Plus, Settings, type LucideIcon } from 'lucide-react'
 import { useState, type ReactElement } from 'react'
 import { Button, IconButton } from '../components/ui'
 import { Select } from '../components/ui/Select'
@@ -11,7 +11,7 @@ export const pageDetails = {
   content: { title: '内容', icon: Files },
   changes: { title: '更改', icon: GitPullRequest },
   history: { title: '历史', icon: History },
-  settings: { title: '设置', icon: Settings2 },
+  settings: { title: '设置', icon: Settings },
 } satisfies Record<Page, { title: string; icon: LucideIcon }>
 
 const mainPages = ['workspace', 'content', 'changes', 'history'] as const
