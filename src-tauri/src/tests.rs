@@ -453,8 +453,11 @@ fn npm_preview_starts_with_busy_port_and_stops() {
     let (project, install) =
         preview::Project::load(&fixture.root, &fixture.tools, &support, &profile).unwrap();
     assert!(install.node_version.is_some());
+    assert!(!install.dependencies_installed);
     assert!(!install.dependencies_current);
-    runtime.start(project, &direct, true).unwrap();
+    let installing = runtime.start(project, &direct, true).unwrap();
+    assert_eq!(installing.root.as_deref(), Some(fixture.root.as_path()));
+    assert_eq!(installing.operation, Some("install"));
     let wait = |expected| {
         let until = Instant::now() + Duration::from_secs(25);
         loop {
@@ -474,16 +477,44 @@ fn npm_preview_starts_with_busy_port_and_stops() {
     wait("installed");
     let (project, install) =
         preview::Project::load(&fixture.root, &fixture.tools, &support, &profile).unwrap();
+    assert!(install.dependencies_installed);
     assert!(install.dependencies_current);
     let busy = std::net::TcpListener::bind("127.0.0.1:3000").ok();
     runtime.start(project, &direct, false).unwrap();
     let state = wait("running");
+    assert_eq!(state.root.as_deref(), Some(fixture.root.as_path()));
+    assert_eq!(state.operation, Some("serve"));
+    assert!(runtime.stop_run(&fixture.root, installing.run_id).is_err());
+    assert!(runtime.stop_run(&support, state.run_id).is_err());
     let address = state.url.unwrap().parse::<url::Url>().unwrap();
     if busy.is_some() {
         assert_ne!(address.port(), Some(3000));
     }
     assert_eq!(address.host_str(), Some("127.0.0.1"));
-    runtime.stop();
-    wait("stopped");
+    assert_eq!(state.port, address.port());
+    runtime.stop_run(&fixture.root, state.run_id).unwrap();
+    let stopped = wait("stopped");
+    assert_eq!(stopped.port, state.port);
+    assert!(stopped.url.is_none());
     assert!(std::net::TcpStream::connect(("127.0.0.1", address.port().unwrap())).is_err());
+
+    fixture.write(
+        "serve.cjs",
+        "console.error('fixture startup error'); process.exit(7);",
+    );
+    let (project, _) =
+        preview::Project::load(&fixture.root, &fixture.tools, &support, &profile).unwrap();
+    let next = runtime.start(project, &direct, false).unwrap();
+    assert!(next.run_id > state.run_id);
+    let failed = wait("failed");
+    assert_eq!(failed.run_id, next.run_id);
+    assert!(failed.url.is_none());
+    assert!(failed.detail.unwrap().contains("进程已退出"));
+    let retained = serde_json::to_value(runtime.snapshot().unwrap()).unwrap();
+    assert!(retained["logCount"].as_u64().unwrap() >= 1);
+    assert!(retained["logs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|log| log == "fixture startup error"));
 }

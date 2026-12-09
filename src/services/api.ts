@@ -41,8 +41,12 @@ export type Progress = { job: string; stage: string; received: number; total: nu
 export type Auth = { account: string | null; error: string | null }
 export type Diagnostics = Record<'git' | 'gh' | 'download', { ok: boolean; detail?: string }>
 export type Deployment = { sha: string; state: 'waiting' | 'running' | 'success' | 'failed'; url: string | null; detail: string | null }
-export type PreviewInfo = { script: string; requirement: string; nodeVersion: string | null; missing: string | null; dependenciesCurrent: boolean; installCommand: string; previewCommand: string }
-export type PreviewSnapshot = { phase: 'idle' | 'starting' | 'running' | 'installing' | 'stopped' | 'installed' | 'failed'; url: string | null; detail: string | null; logs: string[] }
+export type PreviewInfo = { script: string; requirement: string; nodeVersion: string | null; missing: string | null; dependenciesInstalled: boolean; dependenciesCurrent: boolean; installCommand: string; previewCommand: string }
+export type PreviewSnapshot = {
+  root: string | null; runId: number; operation: 'serve' | 'install' | null
+  phase: 'idle' | 'starting' | 'running' | 'installing' | 'stopped' | 'installed' | 'failed'
+  url: string | null; port: number | null; detail: string | null; logCount: number; logs: string[]
+}
 
 export function request<T>(action: string, params: Record<string, unknown> = {}): Promise<T> {
   return invoke<T>('api', { request: { action, ...params } })

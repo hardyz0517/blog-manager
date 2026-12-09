@@ -39,17 +39,18 @@ export function Empty({ title, children, action }: { title: string; children?: R
   return <div className="empty"><strong>{title}</strong>{children && <p>{children}</p>}{action && <div>{action}</div>}</div>
 }
 
-export function Modal({ title, description, onClose, children, wide = false }: {
-  title: string; description?: string; onClose: () => void; children: ReactNode; wide?: boolean
+export function Modal({ title, description, onClose, children, footer, wide = false, className = '' }: {
+  title: string; description?: string; onClose: () => void; children: ReactNode; footer?: ReactNode; wide?: boolean; className?: string
 }) {
   return <Dialog.Root open onOpenChange={open => { if (!open) onClose() }}>
     <Dialog.Portal>
       <Dialog.Overlay className="modal-overlay" />
-      <Dialog.Content className={`modal ${wide ? 'modal--wide' : ''}`} aria-describedby={description ? undefined : 'modal-assist'}>
+      <Dialog.Content className={`modal ${wide ? 'modal--wide' : ''} ${className}`} aria-describedby={description ? undefined : 'modal-assist'}>
         <div className="modal-heading"><div><Dialog.Title title={title}>{title}</Dialog.Title>
           </div><Dialog.Close asChild><IconButton label="关闭"><X size={17} /></IconButton></Dialog.Close></div>
         <Dialog.Description id={description ? undefined : 'modal-assist'} title={description} className={description ? 'modal-description' : 'sr-only'}>{description ?? title}</Dialog.Description>
         <ScrollArea className="modal-body" label={title}>{children}</ScrollArea>
+        {footer && <footer className="modal-actions">{footer}</footer>}
       </Dialog.Content>
     </Dialog.Portal>
   </Dialog.Root>

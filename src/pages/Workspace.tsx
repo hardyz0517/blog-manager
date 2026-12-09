@@ -1,8 +1,9 @@
-import { ArrowDownToLine, ArrowRight, ArrowUpRight, BookOpen, FileText, FolderGit2, Monitor, Plus, RefreshCw, Send, StickyNote } from 'lucide-react'
+import { ArrowDownToLine, ArrowRight, ArrowUpRight, BookOpen, FileText, FolderGit2, Plus, RefreshCw, Send, StickyNote } from 'lucide-react'
 import { useApp } from '../app/context'
 import { Button, Empty, IconButton, Message, Pending, Skeleton } from '../components/ui'
 import { ScrollArea } from '../components/ui/ScrollArea'
 import { SyncSummary } from '../components/shared/Status'
+import { PreviewPanel } from '../features/preview/PreviewControls'
 import { useEffect, useRef } from 'react'
 import { useLoad } from '../hooks/useAsync'
 import { githubUrl, kindLabel, kinds, repository, request, when, type Catalog, type Deployment, type Kind, type Entry } from '../services/api'
@@ -93,10 +94,7 @@ export function Workspace() {
         </div>
       </section>
       <div className="workspace-section stack">
-        <section className="utility-card">
-          <div className="section-top"><h2>本地预览</h2><Monitor size={16} className="muted" /></div>
-          <Button variant="plain" onClick={showPreview}>预览设置<ArrowRight size={14} /></Button>
-        </section>
+        <PreviewPanel showDetails={showPreview} />
         <section className="utility-card">
           <div className="section-top"><h2>网站部署</h2>{github && <IconButton label="刷新部署状态" onClick={deployment.reload}><RefreshCw size={15} /></IconButton>}</div>
           {deployment.loading && !deployment.data ? <Pending /> : deployment.error ? <Message>{deployment.error}</Message> : deployment.data

@@ -26,16 +26,23 @@ pub struct Info {
     pub requirement: String,
     pub node_version: Option<String>,
     pub missing: Option<String>,
+    pub dependencies_installed: bool,
     pub dependencies_current: bool,
     pub install_command: String,
     pub preview_command: String,
 }
 
 #[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Snapshot {
+    pub root: Option<PathBuf>,
+    pub run_id: u64,
+    pub operation: Option<&'static str>,
     pub phase: &'static str,
     pub url: Option<String>,
+    pub port: Option<u16>,
     pub detail: Option<String>,
+    log_count: u64,
     logs: VecDeque<String>,
 }
 
@@ -47,9 +54,14 @@ impl Default for Preview {
     fn default() -> Self {
         Self {
             snapshot: Arc::new(Mutex::new(Snapshot {
+                root: None,
+                run_id: 0,
+                operation: None,
                 phase: "idle",
                 url: None,
+                port: None,
                 detail: None,
+                log_count: 0,
                 logs: VecDeque::new(),
             })),
             cancel: Arc::default(),
@@ -162,12 +174,18 @@ impl Project {
             hash.update(version);
             format!("{:x}", hash.finalize())
         });
-        let fresh = dependencies_current(root, &stamp, fingerprint.as_deref(), has_dependencies);
+        let installed = if has_dependencies {
+            dependencies_present(root)
+        } else {
+            stamp.is_file()
+        };
+        let fresh = installed && stamp_matches(&stamp, fingerprint.as_deref());
         let info = Info {
             script: profile.preview_script.clone(),
             requirement: requirement.clone(),
             node_version: tool.as_ref().map(|(_, _, v)| v.clone()),
             missing,
+            dependencies_installed: installed,
             dependencies_current: fresh,
             install_command: "npm ci".into(),
             preview_command: format!(
@@ -220,11 +238,16 @@ fn dependencies_current(
     fingerprint: Option<&str>,
     has_dependencies: bool,
 ) -> bool {
-    (!has_dependencies
-        || config::confined(root, "node_modules/.package-lock.json")
-            .is_ok_and(|path| path.is_file()))
-        && fingerprint
-            .is_some_and(|expected| fs::read_to_string(stamp).is_ok_and(|stamp| stamp == expected))
+    (!has_dependencies || dependencies_present(root)) && stamp_matches(stamp, fingerprint)
+}
+
+fn stamp_matches(stamp: &Path, fingerprint: Option<&str>) -> bool {
+    fingerprint
+        .is_some_and(|expected| fs::read_to_string(stamp).is_ok_and(|stamp| stamp == expected))
+}
+
+fn dependencies_present(root: &Path) -> bool {
+    config::confined(root, "node_modules/.package-lock.json").is_ok_and(|path| path.is_file())
 }
 
 impl Preview {
@@ -234,6 +257,15 @@ impl Preview {
 
     pub fn stop(&self) {
         self.cancel.store(true, Ordering::Relaxed);
+    }
+
+    pub fn stop_run(&self, root: &Path, run_id: u64) -> Result<()> {
+        let state = process::lock(&self.snapshot)?;
+        if state.root.as_deref() != Some(root) || state.run_id != run_id {
+            return Err(AppError::input("当前预览进程已变更，请刷新状态"));
+        }
+        self.stop();
+        Ok(())
     }
 
     pub fn busy(&self) -> Result<bool> {
@@ -296,9 +328,14 @@ impl Preview {
         };
         self.cancel.store(false, Ordering::Relaxed);
         *state = Snapshot {
+            root: Some(project.root.clone()),
+            run_id: state.run_id + 1,
+            operation: Some(if install { "install" } else { "serve" }),
             phase: if install { "installing" } else { "starting" },
             url: port.map(|p| format!("http://127.0.0.1:{p}/")),
+            port,
             detail: None,
+            log_count: 0,
             logs: VecDeque::new(),
         };
         let latest = state.clone();
@@ -343,6 +380,7 @@ fn run_child(
             state.logs.pop_front();
         }
         state.logs.push_back(line);
+        state.log_count += 1;
     };
     let start = Instant::now();
     let mut ready = false;

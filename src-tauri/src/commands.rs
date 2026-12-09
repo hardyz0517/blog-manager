@@ -191,7 +191,10 @@ enum Request {
         url: String,
     },
     PreviewSnapshot,
-    PreviewStop,
+    PreviewStop {
+        root: PathBuf,
+        run_id: u64,
+    },
     Repository {
         root: PathBuf,
         operation: RepoRequest,
@@ -414,8 +417,8 @@ fn execute(ctx: &Context, request: Request, app: &AppHandle) -> Result<Value> {
             Ok(Value::Null)
         }
         Request::PreviewSnapshot => encode(ctx.preview.snapshot()?),
-        Request::PreviewStop => {
-            ctx.preview.stop();
+        Request::PreviewStop { root, run_id } => {
+            ctx.preview.stop_run(&root, run_id)?;
             Ok(Value::Null)
         }
         Request::Repository { root, operation } => repository(ctx, &root, operation, send),
@@ -633,11 +636,17 @@ fn repository(
             let (project, info) = preview::Project::load(root, &ctx.tools, &ctx.data, &profile)?;
             match op {
                 RepoRequest::PreviewInfo => encode(info),
-                _ => encode(ctx.preview.start(
-                    project,
-                    proxy,
-                    matches!(op, RepoRequest::PreviewInstall),
-                )?),
+                _ => {
+                    let current = process::lock(&ctx.settings)?;
+                    if current.active.as_deref() != Some(root) {
+                        return Err(AppError::input("请先切换到该仓库"));
+                    }
+                    encode(ctx.preview.start(
+                        project,
+                        &current.proxy,
+                        matches!(op, RepoRequest::PreviewInstall),
+                    )?)
+                }
             }
         }
     }

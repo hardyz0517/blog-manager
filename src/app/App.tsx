@@ -13,6 +13,7 @@ import { Workspace } from '../pages/Workspace'
 import { Content } from '../pages/Content'
 import { CreateContent } from '../features/content/CreateContent'
 import { PreviewDialog } from '../features/preview/PreviewDialog'
+import { PreviewProvider } from '../features/preview/PreviewProvider'
 import { useStaging } from '../features/git/useStaging'
 
 const Changes = lazy(() => import('../pages/Changes').then(module => ({ default: module.Changes })))
@@ -138,7 +139,7 @@ export function App() {
     <main className="main">
       {!context ? <div className="page">
         {settingsLoad.error ? <><Message>{settingsLoad.error}</Message><Button onClick={settingsLoad.reload}>重试</Button></> : <Pending />}
-      </div> : <AppContext.Provider value={context}>
+      </div> : <AppContext.Provider value={context}><PreviewProvider root={repo?.root} refresh={revision} events={events}>
         {action.error && <div className="global-message">
           <ScrollArea label="操作错误"><Message>{action.error}</Message></ScrollArea>
           <IconButton label="关闭错误提示" onClick={clearFeedback}><X size={14} /></IconButton>
@@ -150,7 +151,7 @@ export function App() {
           : <Suspense fallback={<Pending />}>{pages[location.page]}</Suspense>}
         {repo && createKind && <CreateContent key={`${repo.root}:${createKind}`} kind={createKind} onClose={() => setCreateKind(undefined)} />}
         {repo && preview && <PreviewDialog key={repo.root} onClose={() => setPreview(false)} />}
-      </AppContext.Provider>}
+      </PreviewProvider></AppContext.Provider>}
       {toast && <div className="toast">
         <CheckCircle2 size={16} aria-hidden /><span role="status">{toast}</span>
         <IconButton label="关闭提示" onClick={() => setToast(null)}><X size={14} /></IconButton>
