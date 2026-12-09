@@ -3,6 +3,7 @@ import { getCurrentWindow } from '@tauri-apps/api/window'
 import { ArrowUpRight, CheckCircle2, GitBranch, Github, Globe, Plus, RefreshCw, X } from 'lucide-react'
 import { AppContext, type Location, type Page } from './context'
 import { Sidebar, pageDetails, useSidebar } from './Sidebar'
+import { resolveTheme, windowTheme } from './theme'
 import { TitleBar } from './TitleBar'
 import { Button, Empty, IconButton, Message, Pending } from '../components/ui'
 import { ScrollArea } from '../components/ui/ScrollArea'
@@ -75,10 +76,10 @@ export function App() {
 
   useEffect(() => {
     const query = matchMedia('(prefers-color-scheme: dark)')
+    const preference = settings?.theme ?? 'system'
     const render = () => {
-      const theme = settings?.theme === 'dark' || settings?.theme === 'system' && query.matches ? 'dark' : 'light'
-      document.documentElement.dataset.theme = theme
-      void getCurrentWindow().setTheme(theme).catch(() => { /* Some window managers do not expose theme control. */ })
+      document.documentElement.dataset.theme = resolveTheme(preference, query.matches)
+      void getCurrentWindow().setTheme(windowTheme(preference)).catch(() => { /* Some window managers do not expose theme control. */ })
     }
     render()
     query.addEventListener('change', render)
