@@ -11,6 +11,8 @@ export type AppState = {
   status?: Status
   statusError?: string
   statusLoading: boolean
+  replaceStatus: (status: Status) => void
+  refreshStatus: () => void
   profile?: Profile
   action: ReturnType<typeof useAction>
   events: ReturnType<typeof useProgress>

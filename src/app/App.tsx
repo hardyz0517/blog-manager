@@ -122,6 +122,7 @@ export function App() {
 
   const context = settings && {
     settings, repo, status: status.data, statusError: status.error, statusLoading: status.loading,
+    replaceStatus: status.replace, refreshStatus,
     profile: profile.data, action, events, location, go, saveSettings: setCached, updatePreferences, reload, revision,
     create: setCreateKind, showPreview: () => setPreview(true),
   }

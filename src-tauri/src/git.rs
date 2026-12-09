@@ -102,16 +102,8 @@ impl Repo<'_> {
     fn branch_ref(&self) -> Result<String> {
         self.run(&["symbolic-ref", "-q", "HEAD"])
     }
-    fn git_path(&self, name: &str) -> Result<PathBuf> {
-        Ok(PathBuf::from(self.run(&[
-            "rev-parse",
-            "--path-format=absolute",
-            "--git-path",
-            name,
-        ])?))
-    }
-    fn operation(&self) -> Option<String> {
-        [
+    fn operation(&self) -> Result<Option<String>> {
+        let markers = [
             ("MERGE_HEAD", "合并"),
             ("rebase-merge", "变基"),
             ("rebase-apply", "变基 / am"),
@@ -119,13 +111,20 @@ impl Repo<'_> {
             ("REVERT_HEAD", "Revert"),
             ("sequencer", "Git 序列操作"),
             ("BISECT_START", "Bisect"),
-        ]
-        .into_iter()
-        .find(|(name, _)| self.git_path(name).is_ok_and(|path| path.exists()))
-        .map(|(_, label)| label.into())
+        ];
+        let mut args = vec!["rev-parse", "--path-format=absolute"];
+        for (name, _) in markers {
+            args.extend(["--git-path", name]);
+        }
+        let paths = self.run(&args)?;
+        Ok(paths
+            .lines()
+            .zip(markers)
+            .find(|(path, _)| Path::new(path).exists())
+            .map(|(_, (_, label))| label.into()))
     }
     fn ready(&self) -> Result<()> {
-        if let Some(op) = self.operation() {
+        if let Some(op) = self.operation()? {
             return Err(AppError::new(
                 "gitOperation",
                 format!("仓库正在进行{op}，请先在 Git 中处理"),
@@ -238,7 +237,7 @@ impl Repo<'_> {
             ahead,
             behind,
             last_fetch: record.map(|record| record.timestamp.clone()),
-            operation: self.operation(),
+            operation: self.operation()?,
             changes,
         })
     }

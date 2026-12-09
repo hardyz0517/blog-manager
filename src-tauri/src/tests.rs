@@ -130,6 +130,27 @@ fn empty_index_and_selected_commit_with_rename_and_concurrent_changes() {
 }
 
 #[test]
+fn stage_checks_operation_markers_in_separate_git_directory() {
+    let fixture = Fixture::new();
+    let git_dir = fixture.root.parent().unwrap().join("独立 git 目录");
+    fixture.run(&["init", "--separate-git-dir", &config::display(&git_dir)]);
+    fixture.write("动态.md", "内容\n");
+
+    // Git resolves operation paths relative to its actual metadata directory.
+    fs::write(git_dir.join("BISECT_START"), "main\n").unwrap();
+    let repo = fixture.repo();
+    let paths = ["动态.md".into()];
+    let status = serde_json::to_value(repo.status(&Profile::default(), None).unwrap()).unwrap();
+    assert_eq!(status["operation"], "Bisect");
+    assert_eq!(repo.stage(&paths, true).unwrap_err().code, "gitOperation");
+    assert!(fixture.run(&["ls-files"]).is_empty());
+
+    fs::remove_file(git_dir.join("BISECT_START")).unwrap();
+    repo.stage(&paths, true).unwrap();
+    assert_eq!(fixture.run(&["ls-files"]), "动态.md");
+}
+
+#[test]
 fn fetch_pull_divergence_and_push_retry() {
     let fixture = Fixture::new();
     let repo = fixture.repo();

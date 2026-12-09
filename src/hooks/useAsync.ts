@@ -6,22 +6,31 @@ type Result<T> = { data?: T; error?: string; loading: boolean }
 export function useLoad<T>(key: string | null, load: () => Promise<T>, refresh = 0) {
   const [result, setResult] = useState<Result<T> & { key: string | null }>({ key: null, loading: false })
   const [revision, setRevision] = useState(0)
+  const inFlight = useRef<{ key: string } | null>(null)
   const fetch = useEffectEvent(load)
   const reload = useCallback(() => setRevision(n => n + 1), [])
+  const replace = useCallback((data: T) => {
+    if (key === null) return
+    if (inFlight.current?.key === key) inFlight.current = null
+    setResult(previous => previous.key === key ? { key, data, loading: false } : previous)
+  }, [key])
   useEffect(() => {
     if (key === null) return
-    let disposed = false
+    const request = { key }
+    inFlight.current = request
     setResult(previous => ({ key, loading: true, data: previous.key === key ? previous.data : undefined }))
     fetch().then(
-      data => { if (!disposed) setResult({ key, data, loading: false }) },
+      data => {
+        if (inFlight.current === request) setResult({ key, data, loading: false })
+      },
       error => {
-        if (!disposed) setResult(previous => ({ key, data: previous.data, error: errorText(error), loading: false }))
+        if (inFlight.current === request) setResult(previous => ({ key, data: previous.data, error: errorText(error), loading: false }))
       },
     )
-    return () => { disposed = true }
+    return () => { if (inFlight.current === request) inFlight.current = null }
   }, [key, revision, refresh])
   const view = result.key === key ? result : { loading: key !== null, data: undefined, error: undefined }
-  return { ...view, reload }
+  return { ...view, reload, replace }
 }
 
 export function useAction() {

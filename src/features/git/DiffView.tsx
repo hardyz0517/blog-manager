@@ -40,8 +40,8 @@ export function DiffView({ root, file, revision = 0, commit, review, mode, onMod
   const available = commit || review ? ['index'] as Layer[] : layers(file)
   const [chosen, setChosen] = useState<Layer>(available[0] ?? 'worktree')
   const layer = available.includes(chosen) ? chosen : available[0] ?? 'worktree'
-  const key = JSON.stringify([root, file.path, layer, commit ?? review?.tree])
   const oldPath = layer === 'worktree' && !['R', 'C'].includes(file.worktree) ? null : file.oldPath
+  const key = JSON.stringify([root, file.path, oldPath, layer, commit ?? review?.tree])
   const patch = useLoad(key, () => repository<Patch>(root, 'diff', { path: file.path, oldPath, layer, commit, review }), revision)
   const parsed = useMemo(() => {
     if (!patch.data?.text) return { files: [], error: false }
