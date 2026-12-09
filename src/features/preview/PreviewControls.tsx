@@ -45,10 +45,12 @@ export function PreviewAddress() {
   </div>
 }
 
-export function PreviewActions({ showDetails }: { showDetails?: () => void }) {
+export function PreviewActions({ showDetails, primaryVariant = 'primary' }: {
+  showDetails?: () => void; primaryVariant?: 'primary' | 'secondary'
+}) {
   const preview = usePreviewContext()
   if (preview.running) return <>
-    <Button variant="primary" disabled={preview.busy || !preview.snapshot?.url} onClick={() => void preview.open()}>打开预览<ArrowUpRight size={14} /></Button>
+    <Button variant={primaryVariant} disabled={preview.busy || !preview.snapshot?.url} onClick={() => void preview.open()}>打开预览<ArrowUpRight size={14} /></Button>
     <Button disabled={!preview.canStop} onClick={() => void preview.stop()}><Square size={13} />停止</Button>
     <IconButton label="重启预览" disabled={!preview.canStop} onClick={() => void preview.stop(true)}><RotateCw size={15} /></IconButton>
   </>
@@ -59,7 +61,7 @@ export function PreviewActions({ showDetails }: { showDetails?: () => void }) {
   }
   if (preview.busy) return null
   if (preview.checkingFailed) return <Button onClick={preview.reload}>重新检查</Button>
-  if (preview.canStart) return <Button variant="primary" onClick={() => void preview.start()}>
+  if (preview.canStart) return <Button variant={primaryVariant} onClick={() => void preview.start()}>
     <Play size={15} />{preview.failed && !preview.needsInstall ? '重试启动' : '启动预览'}
   </Button>
   if (showDetails && preview.info && !preview.ready) {
@@ -73,13 +75,17 @@ export function PreviewPanel({ showDetails }: { showDetails: () => void }) {
   const reason = preview.info && !preview.ready && !preview.running && !preview.loading
     ? !preview.info.nodeVersion ? '需要兼容的 Node.js 和 npm' : dependenciesLabel(preview.info)
     : undefined
-  return <section className="utility-card preview-panel">
+  return <section className="workspace-card preview-panel">
     <div className="section-top"><h2>本地预览</h2></div>
     <PreviewStatus />
-    {(preview.issue || preview.feedback) && <p className="text-error preview-summary" title={preview.feedback || preview.issue}>{preview.feedback || preview.issue}</p>}
-    {reason && !preview.issue && <p className="muted">{reason}</p>}
-    <PreviewAddress />
-    <div className="actions wrap preview-panel-actions"><PreviewActions showDetails={showDetails} /></div>
-    <Button variant="plain" onClick={showDetails}>环境与运行日志<ArrowRight size={14} /></Button>
+    <div className="preview-panel-info">
+      <PreviewAddress />
+      {(preview.issue || preview.feedback) && <p className="text-error">{preview.feedback || preview.issue}</p>}
+      {reason && !preview.issue && <p className="muted">{reason}</p>}
+    </div>
+    <div className="actions wrap preview-panel-actions"><PreviewActions showDetails={showDetails} primaryVariant="secondary" /></div>
+    <div className="workspace-card-footer">
+      <Button variant="plain" onClick={showDetails}>环境与运行日志<ArrowRight size={14} /></Button>
+    </div>
   </section>
 }
