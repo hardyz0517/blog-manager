@@ -33,7 +33,6 @@ export function SettingsPage() {
   const [panel, setPanel] = useState<Panel | null>(null)
   const [visited, setVisited] = useState<Panel[]>([])
   return <div className="page settings-page">
-    <header className="page-header"><h1>设置</h1></header>
     <Tabs.Root className="settings-layout" orientation="vertical" value={panel ?? (repo ? 'general' : 'repositories')}
       onValueChange={value => {
         const match = panels.find(item => item.id === value)

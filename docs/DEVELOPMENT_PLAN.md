@@ -2,6 +2,8 @@
 
 v1.1.0 的设计、页面改动和桌面验收记录见 [界面重构](UI_REFINEMENT_PLAN.md)。
 
+v1.2.0 依次完成 Tauri 窗口能力核对、App Shell 接线和页面布局调整。ESLint、TypeScript、前端生产构建、3 项 Vitest 和 8 项 Rust 测试通过，Windows x64 便携包已构建。窗口行为和视觉效果待用户实机验收，见 [人工验收清单](UI_REFINEMENT_PLAN.md#v120-人工验收)。
+
 | 阶段 | 依赖与交付 | 验收条件 | 进度 |
 | --- | --- | --- | --- |
 | 0 初始化 | 工具链、只读审计、私有仓库、Tauri | 私有 main 可推送，Windows 可编译 | 初始提交已推送，Windows 发布编译通过 |

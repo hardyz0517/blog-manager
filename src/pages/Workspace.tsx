@@ -1,11 +1,11 @@
-import { ArrowDownToLine, ArrowRight, ArrowUpRight, BookOpen, FileText, FolderGit2, GitBranch, Github, Globe, Monitor, Plus, RefreshCw, Send, StickyNote } from 'lucide-react'
+import { ArrowDownToLine, ArrowRight, ArrowUpRight, BookOpen, FileText, FolderGit2, Monitor, Plus, RefreshCw, Send, StickyNote } from 'lucide-react'
 import { useApp } from '../app/context'
 import { Button, Empty, IconButton, Message, Pending, Skeleton } from '../components/ui'
 import { ScrollArea } from '../components/ui/ScrollArea'
 import { SyncSummary } from '../components/shared/Status'
 import { useEffect, useRef } from 'react'
 import { useLoad } from '../hooks/useAsync'
-import { displayPath, githubUrl, kindLabel, kinds, repository, request, when, type Catalog, type Deployment, type Kind, type Entry } from '../services/api'
+import { githubUrl, kindLabel, kinds, repository, request, when, type Catalog, type Deployment, type Kind, type Entry } from '../services/api'
 
 const kindItems = {
   blog: { icon: FileText, name: '写文章', description: 'Blog · MDX' },
@@ -43,7 +43,6 @@ export function Workspace() {
   function open(url: string) { void action.run('打开浏览器', () => request('openUrl', { url })) }
 
   if (!repo) return <div className="page workspace">
-    <div className="page-header"><h1>工作台</h1></div>
     <ScrollArea label="工作台"><section className="start-panel">
       <div className="start-icon"><FolderGit2 size={25} strokeWidth={1.65} /></div>
       <h2>添加博客仓库</h2>
@@ -58,13 +57,6 @@ export function Workspace() {
   const deployLabels = { waiting: '等待构建', running: '构建 / 部署中', success: '已部署', failed: '部署失败' }
 
   return <div className="page workspace">
-    <header className="page-header">
-      <div><h1>工作台</h1><p title={displayPath(repo.root)}>{repo.name}<span className="header-dot">·</span><GitBranch size={13} />{status?.branch ?? '检查分支中'}</p></div>
-      <div className="actions">
-        {profile?.website && <Button variant="plain" onClick={() => open(profile.website)}><Globe size={15} />访问博客<ArrowUpRight size={13} /></Button>}
-        {github && <IconButton label="打开 GitHub 仓库" onClick={() => open(github)}><Github size={18} /></IconButton>}
-      </div>
-    </header>
     <ScrollArea label="工作台" className="workspace-body">
     <section className="sync-panel">
       <div className="section-top"><div><h2>同步与发布</h2><p className="muted">{status?.publishBranch ?? '读取发布目标…'}</p></div>

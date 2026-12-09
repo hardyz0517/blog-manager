@@ -1,5 +1,5 @@
 import * as Collapsible from '@radix-ui/react-collapsible'
-import { ChevronRight, FileImage, FilePenLine, FileText, Folder, FolderOpen, FolderPlus, Plus, RefreshCw, Search } from 'lucide-react'
+import { ChevronRight, FileImage, FilePenLine, FileText, Folder, FolderOpen, FolderPlus, Plus, Search } from 'lucide-react'
 import { useMemo, useState } from 'react'
 import { useApp } from '../app/context'
 import { Button, Empty, Field, IconButton, Message, Modal, Segments, Skeleton, Split } from '../components/ui'
@@ -36,17 +36,13 @@ function Library({ root, kind }: { root: string; kind: Kind }) {
   const entry = catalog.data?.entries.find(item => item.path === (editing ?? location.path))
 
   return <div className="page pane-page">
-    <header className="page-header">
-      <div><h1>内容</h1><p>{kindLabel[kind]}<span className="header-dot">·</span>{catalog.data?.entries.length ?? '—'} 个文件</p></div>
+    <div className="toolbar content-toolbar">
+      <Segments choices={tabs} label="内容类型" value={kind} onChange={kind => go({ page: 'content', kind })} />
+      <label className="search"><Search size={16} /><input aria-label="搜索内容" placeholder="搜索标题、路径、标签" value={search} onChange={event => setSearch(event.target.value)} /></label>
       <div className="actions">
-        <IconButton label="刷新内容" onClick={reload}><RefreshCw size={17} /></IconButton>
         <Button disabled={!profile} onClick={() => setImages(true)}><FileImage size={16} />导入图片</Button>
         <Button variant="primary" disabled={!profile} onClick={() => create(kind)}><Plus size={17} />新建{kindLabel[kind]}</Button>
       </div>
-    </header>
-    <div className="toolbar">
-      <Segments choices={tabs} label="内容类型" value={kind} onChange={kind => go({ page: 'content', kind })} />
-      <label className="search"><Search size={16} /><input aria-label="搜索内容" placeholder="搜索标题、路径、标签" value={search} onChange={event => setSearch(event.target.value)} /></label>
     </div>
     <Message>{catalog.error}</Message>
     <Split label="调整内容目录宽度" initial={224}

@@ -1,12 +1,13 @@
 import { lazy, Suspense, useEffect, useState } from 'react'
 import { getCurrentWindow } from '@tauri-apps/api/window'
-import { ArrowUpRight, BookOpenText, CheckCircle2, CircleHelp, Files, FolderGit2, GitBranch, GitPullRequest, History, LayoutGrid, Plus, Settings2, X } from 'lucide-react'
+import { ArrowUpRight, CheckCircle2, GitBranch, Github, Globe, Plus, RefreshCw, X } from 'lucide-react'
 import { AppContext, type Location, type Page } from './context'
+import { Sidebar, pageDetails, useSidebar } from './Sidebar'
+import { TitleBar } from './TitleBar'
 import { Button, Empty, IconButton, Message, Pending } from '../components/ui'
-import { Select } from '../components/ui/Select'
 import { ScrollArea } from '../components/ui/ScrollArea'
 import { useAction, useLoad, useProgress } from '../hooks/useAsync'
-import { displayPath, repository, request, type Kind, type Profile, type Settings, type Status } from '../services/api'
+import { githubUrl, repository, request, type Kind, type Profile, type Settings, type Status } from '../services/api'
 import { Workspace } from '../pages/Workspace'
 import { Content } from '../pages/Content'
 import { CreateContent } from '../features/content/CreateContent'
@@ -16,20 +17,13 @@ const Changes = lazy(() => import('../pages/Changes').then(module => ({ default:
 const HistoryPage = lazy(() => import('../pages/History').then(module => ({ default: module.HistoryPage })))
 const SettingsPage = lazy(() => import('../pages/Settings').then(module => ({ default: module.SettingsPage })))
 
-const navigation = [
-  { page: 'workspace', title: '工作台', icon: LayoutGrid },
-  { page: 'content', title: '内容', icon: Files },
-  { page: 'changes', title: '更改', icon: GitPullRequest },
-  { page: 'history', title: '历史', icon: History },
-  { page: 'settings', title: '设置', icon: Settings2 },
-] as const
-
 export function App() {
   const [location, go] = useState<Location>({ page: 'workspace' })
   const [createKind, setCreateKind] = useState<Kind>()
   const [preview, setPreview] = useState(false)
   const [cached, setCached] = useState<Settings>()
   const [revision, setRevision] = useState(0)
+  const sidebar = useSidebar()
   const settingsLoad = useLoad('settings', () => request<Settings>('settings').then(value => { setCached(value); return value }))
   const settings = cached ?? settingsLoad.data
   const repo = settings?.repositories.find(value => value.root === settings.active)
@@ -83,41 +77,49 @@ export function App() {
     if (selected) { setCached(selected); go({ page: 'workspace' }) }
   }
 
+  function openUrl(url: string) {
+    void action.run('打开浏览器', () => request('openUrl', { url }))
+  }
+
+  function pageActions() {
+    if (!repo) return
+    switch (location.page) {
+      case 'workspace': {
+        const website = profile.data?.website
+        const github = githubUrl(status.data?.remoteUrl)
+        if (!website && !github) return
+        return <>
+          {website && <Button variant="plain" onClick={() => openUrl(website)}><Globe size={15} aria-hidden />访问博客<ArrowUpRight size={13} aria-hidden /></Button>}
+          {github && <IconButton label="打开 GitHub 仓库" onClick={() => openUrl(github)}><Github size={17} aria-hidden /></IconButton>}
+        </>
+      }
+      case 'content':
+        return <IconButton label="刷新内容" onClick={reload}><RefreshCw size={16} aria-hidden /></IconButton>
+      case 'changes':
+        return <IconButton label="刷新文件状态" disabled={!!action.pending} onClick={reload}><RefreshCw size={16} aria-hidden /></IconButton>
+      case 'history':
+        return <IconButton label="Fetch 并刷新历史" disabled={!!action.pending || !status.data?.remoteUrl} onClick={async () => {
+          events.reset('git')
+          await action.run('获取远端历史', () => repository(repo.root, 'fetch'))
+          reload()
+        }}><RefreshCw size={16} aria-hidden /></IconButton>
+    }
+  }
+
   const context = settings && {
     settings, repo, status: status.data, statusError: status.error, statusLoading: status.loading,
     profile: profile.data, action, events, location, go, saveSettings: setCached, reload, revision,
     create: setCreateKind, showPreview: () => setPreview(true),
   }
-  const title = navigation.find(nav => nav.page === location.page)!.title
   const pages: Record<Page, React.ReactNode> = { workspace: <Workspace />, content: <Content />, changes: <Changes />, history: <HistoryPage />, settings: <SettingsPage /> }
 
-  return <div className="app-shell">
-    <aside className="sidebar" aria-label="主导航">
-      <div className="app-title"><span className="app-mark"><BookOpenText size={19} strokeWidth={1.9} /></span> BlogManager</div>
-      <div className="sidebar-group">
-        <div className="sidebar-label">仓库</div>
-        <div className="repo-picker">
-          {repo && settings ? <Select label="当前仓库" value={repo.root} title={displayPath(repo.root)} disabled={!!action.pending}
-            icon={<FolderGit2 size={17} aria-hidden />} onChange={root => void activate(root)}
-            options={settings.repositories.map(item => ({ value: item.root, label: item.name, title: displayPath(item.root) }))} /> :
-            <Button className="repo-add" onClick={() => go({ page: 'settings' })}><FolderGit2 size={17} />添加仓库<Plus size={14} /></Button>}
-        </div>
-      </div>
-      <nav>
-        {navigation.map(({ page, title, icon: Icon }) => <button key={page} onClick={() => go({ page })} aria-current={location.page === page ? 'page' : undefined}>
-          <Icon size={17} strokeWidth={1.8} /><span>{title}</span>
-          {page === 'changes' && !!status.data?.changes.length && <small>{status.data.changes.length}</small>}
-        </button>)}
-      </nav>
-      <div className="sidebar-end">
-        <button className="guide-link" onClick={() => void action.run('打开使用说明', () => request('openUrl', { url: 'https://github.com/hardyz0517/blog-manager#readme' }))}>
-          <CircleHelp size={16} />使用说明<ArrowUpRight size={13} />
-        </button>
-      </div>
-    </aside>
+  return <div className="app-shell" data-sidebar-collapsed={sidebar.collapsed}>
+    <Sidebar {...sidebar} page={location.page} go={page => go({ page })} repo={repo} repositories={settings?.repositories ?? []}
+      changeCount={status.data?.changes.length ?? 0} busy={!!action.pending} activate={root => void activate(root)}
+      openGuide={() => void action.run('打开使用说明', () => request('openUrl', { url: 'https://github.com/hardyz0517/blog-manager#readme' }))} />
+    <TitleBar {...pageDetails[location.page]} actions={pageActions()} />
     <main className="main">
       {!context ? <div className="page">
-        <div className="page-header"><h1>{title}</h1></div>
         {settingsLoad.error ? <><Message>{settingsLoad.error}</Message><Button onClick={settingsLoad.reload}>重试</Button></> : <Pending />}
       </div> : <AppContext.Provider value={context}>
         {action.error && <div className="global-message">
@@ -126,7 +128,7 @@ export function App() {
         </div>}
         {profile.error && location.page !== 'settings' && <div className="global-message"><ScrollArea label="仓库配置错误"><Message>{profile.error}</Message></ScrollArea></div>}
         {!repo && location.page !== 'settings' && location.page !== 'workspace'
-          ? <div className="page"><div className="page-header"><h1>{title}</h1></div>
+          ? <div className="page">
               <Empty title="请先添加博客仓库" action={<Button onClick={() => go({ page: 'settings' })}><Plus size={16} />添加仓库</Button>} /></div>
           : <Suspense fallback={<Pending />}>{pages[location.page]}</Suspense>}
         {repo && createKind && <CreateContent key={`${repo.root}:${createKind}`} kind={createKind} onClose={() => setCreateKind(undefined)} />}

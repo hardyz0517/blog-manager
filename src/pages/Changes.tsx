@@ -1,7 +1,7 @@
-import { ArrowDownToLine, ArrowRight, Check, GitCommitHorizontal, ListChecks, RefreshCw, Send } from 'lucide-react'
+import { ArrowDownToLine, ArrowRight, Check, GitCommitHorizontal, ListChecks, Send } from 'lucide-react'
 import { useState } from 'react'
 import { useApp } from '../app/context'
-import { Button, Empty, Field, IconButton, Message, Modal, Pending, Skeleton, Split } from '../components/ui'
+import { Button, Empty, Field, Message, Modal, Pending, Skeleton, Split } from '../components/ui'
 import { ScrollArea } from '../components/ui/ScrollArea'
 import { DiffView, FileLabel, staged } from '../features/git/DiffView'
 import { baseName, errorText, repository, type Change, type Review, type Status } from '../services/api'
@@ -75,14 +75,13 @@ function ChangesPane({ root }: { root: string }) {
   }
 
   return <div className="page pane-page">
-    <header className="page-header">
-      <div><h1>更改</h1><p>{list.length} 个文件<span className="header-dot">·</span>{stagedFiles.length} 个已暂存</p></div>
+    <div className="toolbar changes-toolbar">
+      <span className="muted">{list.length} 个文件 · {stagedFiles.length} 个已暂存</span>
       <div className="actions">
-        <IconButton label="刷新文件状态" disabled={busy} onClick={reload}><RefreshCw size={17} /></IconButton>
         <Button disabled={busy || blocked || !status?.head || !status.remoteUrl} onClick={() => void push()}><Send size={15} />{committed ? '重试推送' : '推送提交'}</Button>
         <Button variant="primary" disabled={busy || blocked || stagedFiles.length === 0} onClick={() => void check()}><ListChecks size={16} />检查提交</Button>
       </div>
-    </header>
+    </div>
     {blocked && <Message>仓库有冲突或 Git 操作正在进行，请先在外部 Git 客户端处理。</Message>}
     <Message>{statusError}</Message>
     <Split label="调整文件列表宽度"
