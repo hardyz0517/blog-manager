@@ -20,6 +20,7 @@ export type Change = { path: string; oldPath: string | null; index: string; work
 export type Status = {
   branch: string; head: string | null; upstream: string | null; remoteUrl: string | null; publishBranch: string;
   ahead: number | null; behind: number | null; lastFetch: string | null; operation: string | null; changes: Change[];
+  defaultCommitMessage: string | null;
 }
 export type Layer = 'index' | 'worktree' | 'untracked'
 export type Patch = { text: string; notice: string | null; before: string | null; after: string | null }

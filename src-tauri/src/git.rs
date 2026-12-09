@@ -1,4 +1,5 @@
 use crate::{
+    commit_message,
     config::{self, FetchRecord, Profile, Proxy},
     process::{self, git, text, AppError, Result},
 };
@@ -13,13 +14,15 @@ use std::{
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Change {
-    path: String,
-    old_path: Option<String>,
-    index: char,
+    pub(crate) path: String,
+    pub(crate) old_path: Option<String>,
+    pub(crate) index: char,
     worktree: char,
     conflict: bool,
     staged: Option<Stats>,
     unstaged: Option<Stats>,
+    #[serde(skip)]
+    index_blob: Option<String>,
 }
 #[derive(Clone, Serialize)]
 pub struct Stats {
@@ -38,6 +41,7 @@ pub struct Status {
     behind: Option<u64>,
     last_fetch: Option<String>,
     operation: Option<String>,
+    default_commit_message: Option<String>,
     changes: Vec<Change>,
 }
 #[derive(Serialize, Deserialize, PartialEq)]
@@ -229,6 +233,16 @@ impl Repo<'_> {
             (None, None) if record.is_some() => (Some(0), Some(0)),
             _ => (None, None),
         };
+        let operation = self.operation()?;
+        let default_commit_message = if operation.is_none() && !changes.iter().any(|c| c.conflict) {
+            commit_message::suggest(
+                profile,
+                changes.iter().filter(|c| !matches!(c.index, '.' | '?')),
+                |file| self.markdown_blob(file.index_blob.as_deref()?),
+            )
+        } else {
+            None
+        };
         Ok(Status {
             branch,
             head,
@@ -238,7 +252,8 @@ impl Repo<'_> {
             ahead,
             behind,
             last_fetch: record.map(|record| record.timestamp.clone()),
-            operation: self.operation()?,
+            operation,
+            default_commit_message,
             changes,
         })
     }
@@ -385,15 +400,17 @@ impl Repo<'_> {
         let branch = self.publish_branch(profile)?;
         let head = self.head();
         let tree = self.run(&["write-tree"])?;
-        if self.bytes(&["diff", "--cached", "--quiet"]).is_ok() {
+        let review = Review { branch, head, tree };
+        if self.review_base(&review)? == review.tree {
             return Err(AppError::new("empty", "暂存区没有更改"));
         }
-        Ok(Review { branch, head, tree })
+        Ok(review)
     }
 
     pub fn commit(&self, profile: &Profile, approved: &Review, message: &str) -> Result<String> {
-        if message.trim().is_empty() || message.len() > 8192 {
-            return Err(AppError::input("请填写提交说明（最多 8192 字节）"));
+        let message = message.trim();
+        if message.len() > 8192 || message.contains('\0') {
+            return Err(AppError::input("提交说明最多 8192 字节，且不能包含空字符"));
         }
         if &self.review(profile)? != approved {
             return Err(AppError::new(
@@ -401,7 +418,18 @@ impl Repo<'_> {
                 "审核后分支、HEAD 或暂存区发生变化，请重新检查",
             ));
         }
-        let mut args = vec!["commit-tree", &approved.tree, "-m", message.trim()];
+        let suggested;
+        let message = if message.is_empty() {
+            suggested = self.review_changes(approved).ok().and_then(|files| {
+                commit_message::suggest(profile, &files, |file| {
+                    self.markdown_blob(&format!("{}:{}", approved.tree, file.path))
+                })
+            });
+            suggested.as_deref().unwrap_or("更新博客内容")
+        } else {
+            message
+        };
+        let mut args = vec!["commit-tree", &approved.tree, "-m", message];
         if let Some(parent) = &approved.head {
             args.extend(["-p", parent]);
         }
@@ -430,7 +458,7 @@ impl Repo<'_> {
         check_hash(&review.tree)?;
         if let Some(head) = &review.head {
             check_hash(head)?;
-            Ok(head.clone())
+            self.run(&["rev-parse", "--verify", &format!("{head}^{{tree}}")])
         } else {
             self.run(&["mktree"])
         }
@@ -438,20 +466,36 @@ impl Repo<'_> {
 
     pub fn review_files(&self, profile: &Profile) -> Result<ReviewFiles> {
         let review = self.review(profile)?;
-        let base = self.review_base(&review)?;
+        let files = self.review_changes(&review)?;
+        Ok(ReviewFiles { review, files })
+    }
+
+    fn review_changes(&self, review: &Review) -> Result<Vec<Change>> {
+        let base = self.review_base(review)?;
         let raw = self.bytes(&[
             "diff",
             "-M",
+            "--no-ext-diff",
+            "--no-textconv",
             "--name-status",
             "-z",
             &base,
             &review.tree,
             "--",
         ])?;
-        Ok(ReviewFiles {
-            review,
-            files: parse_name_status(&raw),
-        })
+        Ok(parse_name_status(&raw))
+    }
+
+    fn markdown_blob(&self, object: &str) -> Option<String> {
+        let size = self
+            .run(&["cat-file", "-s", object])
+            .ok()?
+            .parse::<u64>()
+            .ok()?;
+        if size > 2_000_000 {
+            return None;
+        }
+        String::from_utf8(self.bytes(&["cat-file", "blob", object]).ok()?).ok()
     }
 
     pub fn diff(
@@ -787,6 +831,7 @@ fn change(
         conflict,
         staged: None,
         unstaged: None,
+        index_blob: None,
     }
 }
 fn parse_status(raw: &[u8]) -> Vec<Change> {
@@ -810,13 +855,18 @@ fn parse_status(raw: &[u8]) -> Vec<Change> {
         }
         let old = if count == 10 { entries.next() } else { None };
         let mut xy = fields[1].chars();
-        changes.push(change(
+        let mut file = change(
             fields[count - 1],
             old,
             xy.next().unwrap(),
             xy.next().unwrap(),
             count == 11,
-        ));
+        );
+        // Porcelain v2 ordinary and rename records carry the stage-0 blob and mode.
+        if count != 11 && matches!(fields[4], "100644" | "100755") {
+            file.index_blob = Some(fields[7].into());
+        }
+        changes.push(file);
     }
     changes
 }

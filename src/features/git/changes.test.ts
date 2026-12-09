@@ -5,7 +5,7 @@ import { changeLayer, indexChanged, matchesStagedChanges, type ReviewData } from
 const file: Change = { path: 'draft.md', index: 'M', worktree: 'M', oldPath: null, conflict: false, staged: null, unstaged: null }
 const status: Status = {
   branch: 'main', head: 'previous', upstream: null, remoteUrl: null, publishBranch: 'origin/main',
-  ahead: null, behind: null, lastFetch: null, operation: null, changes: [file],
+  ahead: null, behind: null, lastFetch: null, operation: null, changes: [file], defaultCommitMessage: null,
 }
 const review: ReviewData = { review: { branch: 'refs/heads/main', head: status.head, tree: 'tree' }, files: [file] }
 

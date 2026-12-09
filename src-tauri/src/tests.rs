@@ -45,6 +45,238 @@ impl Fixture {
         fs::create_dir_all(file.parent().unwrap()).unwrap();
         fs::write(file, data).unwrap();
     }
+    fn suggested_message(&self, profile: &Profile) -> Option<String> {
+        let status = serde_json::to_value(self.repo().status(profile, None).unwrap()).unwrap();
+        status["defaultCommitMessage"].as_str().map(str::to_owned)
+    }
+}
+
+#[test]
+fn commit_message_tracks_the_staged_blob_and_preserves_custom_input() {
+    let fixture = Fixture::new();
+    let repo = fixture.repo();
+    let profile = Profile::default();
+    let path = "blog/算法.mdx";
+    let paths = [path.into()];
+    let staged = "\u{feff}---\r\ntitle: 'KMP 算法详解'\r\n---\r\n# 正文标题\r\n";
+    fixture.write(path, staged);
+    fixture.write("blog/untracked.md", "# 未跟踪文件\n");
+    assert_eq!(fixture.suggested_message(&profile), None);
+    assert_eq!(repo.review(&profile).err().unwrap().code, "empty");
+
+    repo.stage(&paths, true).unwrap();
+    fixture.write(path, "# 工作区标题\n");
+    let index = fixture.root.join(".git/index");
+    let index_before = fs::read(&index).unwrap();
+    assert_eq!(
+        fixture.suggested_message(&profile).as_deref(),
+        Some("新增文章：KMP 算法详解")
+    );
+    assert_eq!(fs::read(index).unwrap(), index_before);
+    let first = repo
+        .commit(&profile, &repo.review(&profile).unwrap(), "")
+        .unwrap();
+    assert_eq!(
+        fixture.run(&["show", "-s", "--format=%s", &first]),
+        "新增文章：KMP 算法详解"
+    );
+    assert!(fixture
+        .run(&["show", &format!("{first}:{path}")])
+        .contains("正文标题"));
+    assert_eq!(
+        fs::read_to_string(fixture.root.join(path)).unwrap(),
+        "# 工作区标题\n"
+    );
+    assert_eq!(fixture.suggested_message(&profile), None);
+    assert_eq!(repo.review(&profile).err().unwrap().code, "empty");
+
+    repo.stage(&paths, true).unwrap();
+    let expired = repo.review(&profile).unwrap();
+    assert_eq!(
+        fixture.suggested_message(&profile).as_deref(),
+        Some("更新文章：工作区标题")
+    );
+    fixture.write(
+        path,
+        "---\ntitle: [invalid\n---\n```md\n# 代码示例\n```\n# 新暂存标题 ###\n",
+    );
+    repo.stage(&paths, true).unwrap();
+    assert_eq!(
+        fixture.suggested_message(&profile).as_deref(),
+        Some("更新文章：新暂存标题")
+    );
+    assert_eq!(
+        repo.commit(&profile, &expired, "  \n").unwrap_err().code,
+        "changed"
+    );
+    let second = repo
+        .commit(&profile, &repo.review(&profile).unwrap(), " \n\t　")
+        .unwrap();
+    assert_eq!(
+        fixture.run(&["show", "-s", "--format=%s", &second]),
+        "更新文章：新暂存标题"
+    );
+
+    fixture.write(path, "# 自动标题\n");
+    repo.stage(&paths, true).unwrap();
+    let third = repo
+        .commit(
+            &profile,
+            &repo.review(&profile).unwrap(),
+            "  手写说明\n\n详细内容  ",
+        )
+        .unwrap();
+    assert_eq!(
+        fixture.run(&["show", "-s", "--format=%B", &third]),
+        "手写说明\n\n详细内容"
+    );
+}
+
+#[test]
+fn commit_message_covers_content_types_renames_and_deletions() {
+    let fixture = Fixture::new();
+    let repo = fixture.repo();
+    let profile = Profile {
+        docs: config::Section {
+            directory: "notes".into(),
+            ..Profile::default().docs
+        },
+        ..Profile::default()
+    };
+    for (path, contents, added, updated) in [
+        (
+            "notes/physics.md",
+            "电场与电势\n===========\n",
+            "新增笔记：电场与电势",
+            "更新笔记：电场与电势",
+        ),
+        (
+            "moments/today.md",
+            "---\ndate: '2026-12-09T10:09:51+08:00'\n---\n",
+            "发布动态：2026-12-09",
+            "更新动态：2026-12-09",
+        ),
+        (
+            "static/img/kmp.PNG",
+            "image\n",
+            "新增图片：kmp.PNG",
+            "更新图片：kmp.PNG",
+        ),
+        (
+            "src/profile.ts",
+            "const base = 1\n",
+            "新增：profile.ts",
+            "更新：profile.ts",
+        ),
+        (
+            "docs/readme.md",
+            "没有标题\n",
+            "新增：readme.md",
+            "更新：readme.md",
+        ),
+    ] {
+        let paths = [path.into()];
+        fixture.write(path, contents);
+        repo.stage(&paths, true).unwrap();
+        assert_eq!(fixture.suggested_message(&profile).as_deref(), Some(added));
+        repo.commit(&profile, &repo.review(&profile).unwrap(), "")
+            .unwrap();
+        fixture.write(path, format!("{contents}\n新内容\n"));
+        repo.stage(&paths, true).unwrap();
+        assert_eq!(
+            fixture.suggested_message(&profile).as_deref(),
+            Some(updated)
+        );
+        repo.commit(&profile, &repo.review(&profile).unwrap(), "")
+            .unwrap();
+    }
+    fixture.run(&["mv", "--", "docs/readme.md", "docs/new.md"]);
+    assert_eq!(
+        fixture.suggested_message(&profile).as_deref(),
+        Some("重命名：readme.md → new.md")
+    );
+    let sha = repo
+        .commit(&profile, &repo.review(&profile).unwrap(), "")
+        .unwrap();
+    assert_eq!(
+        fixture.run(&["show", "-s", "--format=%s", &sha]),
+        "重命名：readme.md → new.md"
+    );
+    fixture.run(&["rm", "--", "docs/new.md"]);
+    fixture.write("docs/new.md", "# 同名未跟踪文件\n");
+    assert_eq!(
+        fixture.suggested_message(&profile).as_deref(),
+        Some("删除：new.md")
+    );
+    let sha = repo
+        .commit(&profile, &repo.review(&profile).unwrap(), "")
+        .unwrap();
+    assert_eq!(
+        fixture.run(&["show", "-s", "--format=%s", &sha]),
+        "删除：new.md"
+    );
+}
+
+#[test]
+fn commit_message_groups_homogeneous_changes_and_only_explicit_resources() {
+    let fixture = Fixture::new();
+    let repo = fixture.repo();
+    let profile = Profile::default();
+    let article = "blog/kmp/index.mdx";
+    let image = "static/img/blog/kmp.png";
+    let other = "static/img/blog/other.png";
+    fixture.write(article, "# KMP 算法详解\n\n![示意图](/img/blog/kmp.png)\n\n```md\n![示例](/img/blog/other.png)\n```\n");
+    fixture.write(image, "image");
+    fixture.write(other, "different image");
+    repo.stage(&[article.into(), image.into()], true).unwrap();
+    assert_eq!(
+        fixture.suggested_message(&profile).as_deref(),
+        Some("新增文章：KMP 算法详解（含相关资源）")
+    );
+    repo.stage(&[other.into()], true).unwrap();
+    assert_eq!(
+        fixture.suggested_message(&profile).as_deref(),
+        Some("更新博客内容（3 个文件）")
+    );
+    let mixed = repo
+        .commit(&profile, &repo.review(&profile).unwrap(), "")
+        .unwrap();
+    assert_eq!(
+        fixture.run(&["show", "-s", "--format=%s", &mixed]),
+        "更新博客内容（3 个文件）"
+    );
+
+    let articles: [String; 3] = [
+        article.into(),
+        "blog/second.md".into(),
+        "blog/third.md".into(),
+    ];
+    for path in &articles {
+        fixture.write(path, "changed\n");
+    }
+    repo.stage(&articles, true).unwrap();
+    assert_eq!(
+        fixture.suggested_message(&profile).as_deref(),
+        Some("更新 3 篇博客文章")
+    );
+    repo.commit(&profile, &repo.review(&profile).unwrap(), "")
+        .unwrap();
+
+    let notes: [String; 2] = ["docs/one.md".into(), "docs/two.md".into()];
+    for path in &notes {
+        fixture.write(path, "base\n");
+    }
+    repo.stage(&notes, true).unwrap();
+    repo.commit(&profile, &repo.review(&profile).unwrap(), "initial notes")
+        .unwrap();
+    for path in &notes {
+        fixture.write(path, "changed\n");
+    }
+    repo.stage(&notes, true).unwrap();
+    assert_eq!(
+        fixture.suggested_message(&profile).as_deref(),
+        Some("更新 2 篇知识笔记")
+    );
 }
 
 #[test]

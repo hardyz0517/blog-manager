@@ -134,6 +134,13 @@ fn parts(raw: &str) -> Result<Parts<'_>> {
     Err(AppError::input("Front Matter 缺少结束分隔符"))
 }
 
+pub(crate) fn markdown_metadata(raw: &str) -> (&str, Option<Value>) {
+    match parts(raw) {
+        Ok(parts) => (parts.body, yaml_value(parts.yaml).ok()),
+        Err(_) => (raw, None),
+    }
+}
+
 fn mapping(root: &Path, file: &str, label: &str) -> Result<BTreeMap<String, String>> {
     let path = confined(root, file)?;
     if !path.exists() {
