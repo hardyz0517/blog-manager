@@ -15,14 +15,12 @@ export function Changes() {
 }
 
 function ChangesPane({ root }: { root: string }) {
-  const { status, statusLoading, statusError, replaceStatus, refreshStatus, action, reload, revision, events, go } = useApp()
+  const { status, statusLoading, statusError, staging, action, reload, revision, events, go } = useApp()
   const [selected, select] = useState<string>()
   const [mode, setMode] = useState<'unified' | 'split'>('unified')
   const [review, setReview] = useState<ReviewData>()
   const [message, setMessage] = useState('')
   const [committed, setCommitted] = useState<string>()
-  const [pendingStage, setPendingStage] = useState<{ path: string; checked: boolean }>()
-  const [diffRevisions, setDiffRevisions] = useState(new Map<string, number>())
   const list = status?.changes ?? []
   const file = list.find(file => file.path === selected) ?? list[0]
   const stagedFiles = list.filter(staged)
@@ -33,28 +31,6 @@ function ChangesPane({ root }: { root: string }) {
   ]
   const blocked = !!status?.operation || list.some(file => file.conflict)
   const busy = !!action.pending
-
-  async function stage(file: Change, include: boolean) {
-    const paths = file.oldPath ? [file.path, file.oldPath] : [file.path]
-    await action.run(include ? '暂存文件' : '取消暂存', async () => {
-      setPendingStage({ path: file.path, checked: include })
-      try {
-        const next = await repository<Status>(root, 'stage', { paths, staged: include })
-        replaceStatus(next)
-      } catch (error) {
-        // The index write may have succeeded before the status read failed.
-        refreshStatus()
-        throw error
-      } finally {
-        setDiffRevisions(previous => {
-          const nextRevisions = new Map(previous)
-          for (const path of paths) nextRevisions.set(path, (previous.get(path) ?? 0) + 1)
-          return nextRevisions
-        })
-        setPendingStage(undefined)
-      }
-    })
-  }
 
   async function check() {
     const value = await action.run('生成发布检查', () => repository<ReviewData>(root, 'review'))
@@ -104,7 +80,7 @@ function ChangesPane({ root }: { root: string }) {
     <Split label="调整文件列表宽度"
       left={<div className="pane-list">
         <header className="pane-top"><strong>修改文件</strong><span className="muted" role="status">
-          {pendingStage ? (pendingStage.checked ? '正在暂存…' : '正在取消暂存…') : '勾选暂存'}
+          {staging.checked ? '正在更新暂存区…' : '勾选暂存'}
         </span></header>
         <ScrollArea label="修改文件">
         {statusLoading && !status ? <Skeleton label="加载 Git 更改" rows={4} /> : list.length === 0 ? <Empty title="工作区没有更改" /> : groups.filter(group => group.files.length).map(group =>
@@ -113,8 +89,11 @@ function ChangesPane({ root }: { root: string }) {
           {group.files.map(item =>
           <div key={item.path} className={`change-row ${file?.path === item.path ? 'selected' : ''}`}>
             <input type="checkbox" aria-label={`暂存 ${item.path}`}
-              checked={pendingStage?.path === item.path ? pendingStage.checked : staged(item)} disabled={busy || blocked}
-              onChange={event => void stage(item, event.target.checked)} />
+              checked={staging.checked?.get(item.path) ?? staged(item)} disabled={blocked || busy && !staging.checked}
+              onChange={event => {
+                if (!selected && file) select(file.path)
+                staging.stage(item, event.target.checked)
+              }} />
             <button onClick={() => select(item.path)}><FileLabel file={item} />{staged(item) && item.worktree !== '.' && <span className="mixed" title="另有未暂存更改" />}</button>
           </div>)}</section>
         )}
@@ -130,7 +109,7 @@ function ChangesPane({ root }: { root: string }) {
         </div>
       </div>}
       right={<div className="diff-surface">
-        {file ? <DiffView key={file.path} root={root} file={file} revision={revision + (diffRevisions.get(file.path) ?? 0)} mode={mode} onMode={setMode} /> :
+        {file ? <DiffView key={file.path} root={root} file={file} revision={revision + (staging.versions?.get(file.path) ?? 0)} mode={mode} onMode={setMode} /> :
           <Empty title="没有可查看的差异" action={<Button variant="plain" onClick={() => go({ page: 'content' })}>查看内容<ArrowRight size={14} /></Button>} />}
       </div>} />
     {review && <ReviewDialog root={root} data={review} message={message} setMessage={setMessage} mode={mode} setMode={setMode}

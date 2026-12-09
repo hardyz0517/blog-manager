@@ -492,7 +492,7 @@ fn repository(
         RepoRequest::Stage { paths, staged } => {
             let _write = ctx.writing()?;
             repo.stage(&paths, staged)?;
-            encode(repo.status(&profile, stored.fetched.as_ref())?)
+            Ok(Value::Null)
         }
         RepoRequest::Diff {
             path,

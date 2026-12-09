@@ -13,6 +13,7 @@ import { Workspace } from '../pages/Workspace'
 import { Content } from '../pages/Content'
 import { CreateContent } from '../features/content/CreateContent'
 import { PreviewDialog } from '../features/preview/PreviewDialog'
+import { useStaging } from '../features/git/useStaging'
 
 const Changes = lazy(() => import('../pages/Changes').then(module => ({ default: module.Changes })))
 const HistoryPage = lazy(() => import('../pages/History').then(module => ({ default: module.HistoryPage })))
@@ -35,6 +36,7 @@ export function App() {
   const status = useLoad(repo?.root ?? null, () => repository<Status>(repo!.root, 'status'))
   const profile = useLoad(repo?.root ?? null, () => repository<Profile>(repo!.root, 'profile'))
   const action = useAction()
+  const staging = useStaging(repo?.root, action, status.replace, status.reload)
   const events = useProgress()
   const clearFeedback = action.clear
   const refreshStatus = status.reload
@@ -122,7 +124,7 @@ export function App() {
 
   const context = settings && {
     settings, repo, status: status.data, statusError: status.error, statusLoading: status.loading,
-    replaceStatus: status.replace, refreshStatus,
+    staging,
     profile: profile.data, action, events, location, go, saveSettings: setCached, updatePreferences, reload, revision,
     create: setCreateKind, showPreview: () => setPreview(true),
   }

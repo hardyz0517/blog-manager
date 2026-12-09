@@ -155,6 +155,7 @@ impl Repo<'_> {
 
     pub fn status(&self, profile: &Profile, fetched: Option<&FetchRecord>) -> Result<Status> {
         let raw = self.bytes(&[
+            "--no-optional-locks",
             "status",
             "--porcelain=v2",
             "-z",

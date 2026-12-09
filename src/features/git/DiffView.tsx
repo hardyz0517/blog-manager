@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react'
+import { memo, useMemo, useState } from 'react'
 import { Diff, Hunk, markEdits, parseDiff, tokenize } from 'react-diff-view'
 import { Empty, Message, Pending, Segments } from '../../components/ui'
 import { ScrollArea } from '../../components/ui/ScrollArea'
@@ -33,7 +33,7 @@ export function FileLabel({ file, paths = true }: { file: Change; paths?: boolea
   </>
 }
 
-export function DiffView({ root, file, revision = 0, commit, review, mode, onMode }: {
+export const DiffView = memo(function DiffView({ root, file, revision = 0, commit, review, mode, onMode }: {
   root: string; file: Change; revision?: number; commit?: string; review?: Review
   mode: 'unified' | 'split'; onMode: (value: 'unified' | 'split') => void
 }) {
@@ -77,4 +77,4 @@ export function DiffView({ root, file, revision = 0, commit, review, mode, onMod
         ) : !patch.error && <Empty title="没有文本行变化">{patch.data?.text && <code className="diff-meta">{patch.data.text}</code>}</Empty>}
     </ScrollArea>
   </div>
-}
+})
