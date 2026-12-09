@@ -2,6 +2,7 @@ import { useRef, useState } from 'react'
 import type { useAction } from '../../hooks/useAsync'
 import { repository, type Change, type Status } from '../../services/api'
 import { createStagingQueue } from './stagingQueue'
+import { indexChanged } from './changes'
 
 export function useStaging(root: string | undefined, action: ReturnType<typeof useAction>,
   replaceStatus: (status: Status) => void, reloadStatus: () => void) {
@@ -9,11 +10,23 @@ export function useStaging(root: string | undefined, action: ReturnType<typeof u
   const [pending, setPending] = useState<{ root: string; checked: ReadonlyMap<string, boolean> }>()
   const [finished, setFinished] = useState<{ root: string; versions: ReadonlyMap<string, number> }>()
 
-  function stage(file: Change, staged: boolean) {
-    if (!root) return
-    const intent = { path: file.path, paths: file.oldPath ? [file.path, file.oldPath] : [file.path], staged }
+  function stage(files: readonly Change[], staged: boolean) {
+    if (!root || !files.length) return
+    const changes = files.map(file => {
+      const initiallyStaged = indexChanged(file)
+      const rename = (staged ? file.worktree : file.index) === 'R'
+      return {
+        initiallyStaged,
+        intent: {
+          path: file.path,
+          paths: rename && file.oldPath ? [file.path, file.oldPath] : [file.path],
+          staged,
+          refreshIndex: staged && initiallyStaged && file.worktree !== '.',
+        },
+      }
+    })
     const enqueue = (queue: ReturnType<typeof createStagingQueue>) => {
-      setPending({ root, checked: queue.enqueue(intent, file.index !== '.' && file.index !== '?') })
+      setPending({ root, checked: queue.enqueueBatch(changes) })
     }
     if (session.current?.root === root) {
       enqueue(session.current.queue)

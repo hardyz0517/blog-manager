@@ -1,48 +1,39 @@
-import { memo, useMemo, useState } from 'react'
+import { memo, useMemo } from 'react'
 import { Diff, Hunk, markEdits, parseDiff, tokenize } from 'react-diff-view'
 import { Empty, Message, Pending, Segments } from '../../components/ui'
 import { ScrollArea } from '../../components/ui/ScrollArea'
 import { useLoad } from '../../hooks/useAsync'
-import { baseName, repository, type Change, type Layer, type Patch, type Review } from '../../services/api'
+import { baseName, repository, type Change, type Layer, type Patch } from '../../services/api'
+import { changeLayer, indexChanged } from './changes'
 
 const modes = [{ id: 'unified', label: '统一' }, { id: 'split', label: '分栏' }] as const
 const labels: Record<Layer, string> = { index: '已暂存', worktree: '未暂存', untracked: '未跟踪' }
 const states: Record<string, string> = { A: '新增', M: '修改', D: '删除', R: '重命名', C: '复制', T: '类型变化', U: '冲突', '?': '未跟踪' }
 
-export function staged(change: Change) { return change.index !== '.' && change.index !== '?' }
-export function layers(change: Change): Layer[] {
-  if (change.index === '?') return ['untracked']
-  const result: Layer[] = []
-  if (staged(change)) result.push('index')
-  if (change.worktree !== '.') result.push('worktree')
-  return result
-}
-export function statusLabel(change: Change) {
-  if (change.conflict) return '冲突'
-  return states[change.index === '.' ? change.worktree : change.index] ?? '有更改'
-}
-
-export function FileLabel({ file, paths = true }: { file: Change; paths?: boolean }) {
-  const added = (file.staged?.added ?? 0) + (file.unstaged?.added ?? 0)
-  const deleted = (file.staged?.deleted ?? 0) + (file.unstaged?.deleted ?? 0)
-  return <><span className={`file-code ${file.conflict || file.index === 'D' || file.worktree === 'D' ? 'text-error' : ''}`} title={statusLabel(file)}>{file.conflict ? '!' : file.index === '.' ? file.worktree : file.index}</span>
-    <span className="file-label"><strong title={file.path}>{baseName(file.path)}</strong>{paths && <small title={file.oldPath ? `${file.oldPath} → ${file.path}` : file.path}>
-      {file.oldPath ? `${file.oldPath} → ${file.path}` : file.path}
-    </small>}</span>
-    {(added > 0 || deleted > 0) && <span className="line-stats">{added > 0 && <span className="text-success">+{added}</span>}{deleted > 0 && <span className="text-error">−{deleted}</span>}</span>}
+export function FileLabel({ file, layer }: { file: Change; layer: Layer }) {
+  const code = file.conflict ? 'U' : layer === 'worktree' ? file.worktree : file.index
+  const path = file.oldPath && ['R', 'C'].includes(code) ? `${file.oldPath} → ${file.path}` : file.path
+  return <><span className={`file-code ${file.conflict || code === 'D' ? 'text-error' : ''}`} title={file.conflict ? '冲突' : states[code] ?? '有更改'}>{code}</span>
+    <span className="file-label"><strong title={baseName(file.path)}>{baseName(file.path)}</strong><small title={path}>{path}</small></span>
   </>
 }
 
-export const DiffView = memo(function DiffView({ root, file, revision = 0, commit, review, mode, onMode }: {
-  root: string; file: Change; revision?: number; commit?: string; review?: Review
+export function LineStats({ stats }: { stats: Change['staged'] }) {
+  if (!stats || (!stats.added && !stats.deleted)) return null
+  return <span className="line-stats">
+    {!!stats.added && <span className="text-success">+{stats.added}</span>}
+    {!!stats.deleted && <span className="text-error">−{stats.deleted}</span>}
+  </span>
+}
+
+export const DiffView = memo(function DiffView({ root, file, revision = 0, commit, layer = 'index', onLayer, mode, onMode }: {
+  root: string; file: Change; revision?: number; commit?: string
+  layer?: Layer; onLayer?: (layer: Layer) => void
   mode: 'unified' | 'split'; onMode: (value: 'unified' | 'split') => void
 }) {
-  const available = commit || review ? ['index'] as Layer[] : layers(file)
-  const [chosen, setChosen] = useState<Layer>(available[0] ?? 'worktree')
-  const layer = available.includes(chosen) ? chosen : available[0] ?? 'worktree'
-  const oldPath = layer === 'worktree' && !['R', 'C'].includes(file.worktree) ? null : file.oldPath
-  const key = JSON.stringify([root, file.path, oldPath, layer, commit ?? review?.tree])
-  const patch = useLoad(key, () => repository<Patch>(root, 'diff', { path: file.path, oldPath, layer, commit, review }), revision)
+  const oldPath = layer === 'untracked' || layer === 'worktree' && !['R', 'C'].includes(file.worktree) ? null : file.oldPath
+  const key = JSON.stringify([root, file.path, oldPath, layer, commit])
+  const patch = useLoad(key, () => repository<Patch>(root, 'diff', { path: file.path, oldPath, layer, commit }), revision)
   const parsed = useMemo(() => {
     if (!patch.data?.text) return { files: [], error: false }
     try {
@@ -53,24 +44,30 @@ export const DiffView = memo(function DiffView({ root, file, revision = 0, commi
       return { files: [], error: true }
     }
   }, [patch.data?.text])
+  const hasHunks = parsed.files.some(({ file }) => file.hunks.length > 0)
+  const hasImages = patch.data?.before || patch.data?.after
+  const available: Layer[] = indexChanged(file) ? ['index'] : []
+  const workingLayer = changeLayer(file)
+  if (workingLayer) available.push(workingLayer)
 
   return <div className="diff-view">
     <header className="pane-top">
-      <div className="truncate"><strong>{baseName(file.path)}</strong><small title={file.path}>{file.path}</small></div>
-      <Segments choices={modes} value={mode} label="Diff 布局" onChange={onMode} />
+      <div className="truncate"><strong title={baseName(file.path)}>{baseName(file.path)}</strong><small title={file.path}>{file.path}</small></div>
+      {(!onLayer || hasHunks) && <Segments choices={modes} value={mode} label="Diff 布局" onChange={onMode} />}
     </header>
-    {!commit && !review && <div className="diff-layers"><Segments label="差异范围" choices={available.map(id => ({ id, label: labels[id] }))} value={layer} onChange={setChosen} />
+    {onLayer && <div className="diff-layers">
+      {available.length > 1 ? <Segments label="差异范围" choices={available.map(id => ({ id, label: labels[id] }))} value={layer} onChange={onLayer} /> : <strong>{labels[layer]}</strong>}
       <span className="muted">{{ index: 'HEAD → Index', worktree: 'Index → Working Tree', untracked: '新增文件' }[layer]}</span></div>}
     <ScrollArea className="diff-scroll" label="文件差异" horizontal>
       <Message>{patch.error}</Message>
       {patch.loading && !patch.data ? <Pending label="加载文件差异…" /> : patch.data?.notice ? <>
-        <Empty title={patch.data.notice} />
-        {(patch.data.before || patch.data.after) && <div className="image-diff">
+        {(!onLayer || !hasImages) && <Empty title={patch.data.notice} />}
+        {hasImages && <div className="image-diff">
           {patch.data.before && <figure><figcaption>修改前</figcaption><img src={patch.data.before} alt="修改前的图片" /></figure>}
           {patch.data.after && <figure><figcaption>修改后</figcaption><img src={patch.data.after} alt="修改后的图片" /></figure>}
         </div>}
       </> : parsed.error ? <><Message>差异格式无法解析，以下为 Git 原始输出。</Message><pre className="log">{patch.data?.text}</pre></> :
-        parsed.files.some(({ file }) => file.hunks.length > 0) ? parsed.files.map(({ file: diff, tokens }, i) =>
+        hasHunks ? parsed.files.map(({ file: diff, tokens }, i) =>
           <Diff key={i} viewType={mode} diffType={diff.type} hunks={diff.hunks} tokens={tokens}>
             {hunks => hunks.map(hunk => <Hunk key={hunk.content} hunk={hunk} />)}
           </Diff>

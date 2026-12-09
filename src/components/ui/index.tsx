@@ -68,17 +68,20 @@ export function Segments<T extends string>({ choices, value, onChange, label }: 
   </div>
 }
 
-export function Split({ left, right, initial = 294, label }: { left: ReactNode; right: ReactNode; initial?: number; label: string }) {
+export function Split({ left, right, initial = 294, minWidth = 148, label }: {
+  left: ReactNode; right: ReactNode; initial?: number; minWidth?: number; label: string
+}) {
   const [width, setWidth] = useState(initial)
   const container = useRef<HTMLDivElement>(null)
-  const resize = (value: number) => setWidth(Math.max(148, Math.min((container.current?.clientWidth ?? 1000) * .56, value)))
+  const resize = (value: number) => setWidth(Math.max(minWidth, Math.min((container.current?.clientWidth ?? 1000) * .56, value)))
   return <div ref={container} className="split" style={{ gridTemplateColumns: `minmax(0, min(${width}px, 56%)) 7px minmax(0, 1fr)` }}>
     <div className="split-pane">{left}</div>
     <div className="split-handle" tabIndex={0} role="separator" aria-label={label} aria-orientation="vertical"
       onKeyDown={event => {
         if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') {
           event.preventDefault()
-          resize(width + (event.key === 'ArrowLeft' ? -20 : 20))
+          const current = Math.min(width, (container.current?.clientWidth ?? 1000) * .56)
+          resize(current + (event.key === 'ArrowLeft' ? -20 : 20))
         }
       }}
       onPointerDown={event => { event.preventDefault(); event.currentTarget.setPointerCapture(event.pointerId) }}

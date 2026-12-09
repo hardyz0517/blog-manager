@@ -5,9 +5,9 @@ import { IconButton } from './index'
 
 export type MenuItem = { label: string; icon?: ReactNode; onSelect: () => void; disabled?: boolean; destructive?: boolean }
 
-export function ActionMenu({ label, items }: { label: string; items: MenuItem[] }) {
+export function ActionMenu({ label, items, trigger }: { label: string; items: MenuItem[]; trigger?: ReactNode }) {
   return <Menu.Root>
-    <Menu.Trigger asChild><IconButton label={label}><Ellipsis size={16} /></IconButton></Menu.Trigger>
+    <Menu.Trigger asChild>{trigger ?? <IconButton label={label}><Ellipsis size={16} /></IconButton>}</Menu.Trigger>
     <Menu.Portal>
       <Menu.Content className="select-popup action-menu" sideOffset={5} align="end" collisionPadding={10}>
         {items.map(item => <Menu.Item key={item.label} disabled={item.disabled} onSelect={item.onSelect}

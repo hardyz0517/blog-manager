@@ -1,4 +1,5 @@
-type StageIntent = { path: string; paths: string[]; staged: boolean }
+type StageIntent = { path: string; paths: string[]; staged: boolean; refreshIndex?: boolean }
+type StageChange = { intent: StageIntent; initiallyStaged: boolean }
 type WriteBatch = (paths: string[], staged: boolean) => Promise<void>
 
 export function createStagingQueue(write: WriteBatch) {
@@ -28,23 +29,30 @@ export function createStagingQueue(write: WriteBatch) {
     draining = false
   }
 
-  return {
-    enqueue(intent: StageIntent, initiallyStaged: boolean) {
+  function enqueueBatch(changes: StageChange[]) {
+    for (const { intent, initiallyStaged } of changes) {
       checked.set(intent.path, intent.staged)
       queued.delete(intent.path)
       // A toggle back to the displayed Git state needs no write if this path
       // has never been sent to Git and no queued rename will affect it.
       const affectsPath = (other: StageIntent) => other.paths.some(path => intent.paths.includes(path))
-      if (intent.staged !== initiallyStaged || intent.paths.some(path => touched.has(path)) ||
+      if (intent.refreshIndex || intent.staged !== initiallyStaged || intent.paths.some(path => touched.has(path)) ||
           [...queued.values()].some(affectsPath)) {
         queued.set(intent.path, intent)
       }
-      if (!draining && queued.size) {
-        draining = true
-        writes = writes.then(drain)
-      }
-      return new Map(checked)
+    }
+    if (!draining && queued.size) {
+      draining = true
+      writes = writes.then(drain)
+    }
+    return new Map(checked)
+  }
+
+  return {
+    enqueue(intent: StageIntent, initiallyStaged: boolean) {
+      return enqueueBatch([{ intent, initiallyStaged }])
     },
+    enqueueBatch,
     async reconcile<T>(read: () => Promise<T>, apply: (status: T) => void) {
       for (;;) {
         const checkpoint = writes

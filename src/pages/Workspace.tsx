@@ -1,4 +1,4 @@
-import { ArrowDownToLine, ArrowRight, ArrowUpRight, BookOpen, FileText, FolderGit2, Plus, RefreshCw, Send, StickyNote } from 'lucide-react'
+import { ArrowDownToLine, ArrowRight, ArrowUpRight, BookOpen, FileText, FolderGit2, Plus, RefreshCw, StickyNote } from 'lucide-react'
 import { useApp } from '../app/context'
 import { Button, Empty, IconButton, Message, Pending, Skeleton } from '../components/ui'
 import { ScrollArea } from '../components/ui/ScrollArea'
@@ -68,7 +68,7 @@ export function Workspace() {
             <div className="actions wrap">
               <IconButton label="Fetch 远端状态" disabled={isBusy || !status?.remoteUrl} onClick={() => void sync(false)}><RefreshCw size={16} /></IconButton>
               <Button disabled={isBusy || !status?.remoteUrl || !!status.operation || conflict} onClick={() => void sync(true)}><ArrowDownToLine size={16} />拉取</Button>
-              <Button variant="primary" onClick={() => go({ page: 'changes' })}><Send size={15} />检查并发布</Button>
+              <Button variant="primary" onClick={() => go({ page: 'changes' })}>查看更改<ArrowRight size={15} /></Button>
             </div>
           </div>
           <SyncSummary />

@@ -10,6 +10,18 @@ function deferred<T>() {
 }
 
 describe('staging queue', () => {
+  it('batches new paths and refreshes a file with both staged and working changes', async () => {
+    const write = vi.fn(async () => {})
+    const queue = createStagingQueue(write)
+    queue.enqueueBatch([
+      { intent: intent('新增内容.md'), initiallyStaged: false },
+      { intent: { ...intent('mixed.md'), refreshIndex: true }, initiallyStaged: true },
+      { intent: { path: 'new.md', paths: ['new.md', 'old.md'], staged: true }, initiallyStaged: false },
+    ])
+    await queue.reconcile(async () => undefined, () => {})
+    expect(write).toHaveBeenCalledExactlyOnceWith(['新增内容.md', 'mixed.md', 'new.md', 'old.md'], true)
+  })
+
   it('accepts immediate clicks and batches writes while preserving the latest intent', async () => {
     const first = deferred<void>()
     const write = vi.fn<(paths: string[], staged: boolean) => Promise<void>>()
