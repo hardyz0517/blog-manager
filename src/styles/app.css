@@ -278,9 +278,8 @@ progress { accent-color: var(--primary); max-width: 100%; }
 .deployment-card, .preview-panel { display: flex; flex-direction: column; gap: var(--space-1); overflow-wrap: anywhere; }
 .deployment-details { display: grid; justify-items: start; gap: 2px; }
 .workspace-card-footer { align-self: flex-start; margin-top: auto; margin-inline-start: -8px; }
-.preview-panel > .preview-status { display: grid; grid-template-columns: 14px minmax(0, 1fr); }
-.preview-panel > .preview-status > i { justify-self: center; }
-.preview-panel-info { min-height: 28px; }
+.preview-panel .section-top > .preview-status { font-size: var(--text-sm); white-space: nowrap; }
+.preview-panel-info:empty { display: none; }
 .preview-panel-actions { min-height: var(--control-height); gap: var(--space-1); }
 .preview-panel .preview-address { justify-content: flex-start; gap: var(--space-1); }
 .preview-panel .preview-address code { font-variant-numeric: tabular-nums; }

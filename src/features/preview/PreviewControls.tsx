@@ -2,7 +2,6 @@ import { ArrowRight, ArrowUpRight, Check, CircleAlert, Copy, LoaderCircle, Play,
 import { useEffect, useState } from 'react'
 import { Button, IconButton } from '../../components/ui'
 import { usePreviewContext } from './PreviewProvider'
-import { dependenciesLabel } from './previewState'
 
 export function CopyButton({ label, value }: { label: string; value: string }) {
   const [result, setResult] = useState<{ value: string; copied: boolean }>()
@@ -73,11 +72,11 @@ export function PreviewActions({ showDetails, primaryVariant = 'primary' }: {
 export function PreviewPanel({ showDetails }: { showDetails: () => void }) {
   const preview = usePreviewContext()
   const reason = preview.info && !preview.ready && !preview.running && !preview.loading
-    ? !preview.info.nodeVersion ? '需要兼容的 Node.js 和 npm' : dependenciesLabel(preview.info)
+    ? !preview.info.nodeVersion ? '需要兼容的 Node.js 和 npm'
+      : !preview.info.dependenciesInstalled ? '尚未安装博客依赖' : undefined
     : undefined
   return <section className="workspace-card preview-panel">
-    <div className="section-top"><h2>本地预览</h2></div>
-    <PreviewStatus />
+    <div className="section-top"><h2>本地预览</h2><PreviewStatus /></div>
     <div className="preview-panel-info">
       <PreviewAddress />
       {(preview.issue || preview.feedback) && <p className="text-error">{preview.feedback || preview.issue}</p>}
