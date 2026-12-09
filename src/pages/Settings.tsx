@@ -2,7 +2,7 @@ import { open } from '@tauri-apps/plugin-dialog'
 import * as Tabs from '@radix-ui/react-tabs'
 import * as Collapsible from '@radix-ui/react-collapsible'
 import { ArrowUpRight, ChevronRight, Download, ExternalLink, FolderOpen, FolderPlus, Github, Link2, Network, RefreshCw, Save, Unlink } from 'lucide-react'
-import { useState } from 'react'
+import { useRef, useState } from 'react'
 import { useApp } from '../app/context'
 import { Button, Empty, Field, IconButton, Message, Modal, Pending, Segments } from '../components/ui'
 import { Select } from '../components/ui/Select'
@@ -10,7 +10,7 @@ import { ScrollArea } from '../components/ui/ScrollArea'
 import { ActionMenu } from '../components/ui/Menu'
 import { ConfirmDialog } from '../components/ui/ConfirmDialog'
 import { useAction, useLoad } from '../hooks/useAsync'
-import { baseName, displayPath, repository, request, type Auth, type Diagnostics, type Identity, type Proxy, type Settings, type Theme, type Tool } from '../services/api'
+import { baseName, displayPath, errorText, repository, request, type Auth, type Diagnostics, type Identity, type Proxy, type Settings, type Theme, type Tool } from '../services/api'
 
 const themes = [{ id: 'light', label: '浅色' }, { id: 'dark', label: '深色' }, { id: 'system', label: '跟随系统' }] as const
 const proxyModes = [
@@ -44,8 +44,9 @@ export function SettingsPage() {
         {panels.map(({ id, name }) => <Tabs.Trigger key={id} value={id}>{name}</Tabs.Trigger>)}
       </Tabs.List>
       <div className="settings-panels">
-        <Preferences />
+        <SettingsPanel id="general"><GeneralSettings /></SettingsPanel>
         <SettingsPanel id="repositories"><RepositorySettings /></SettingsPanel>
+        <SettingsPanel id="network"><NetworkSettings /></SettingsPanel>
         <SettingsPanel id="tools">{visited.includes('tools') && <ToolsSettings />}</SettingsPanel>
         <SettingsPanel id="github">{visited.includes('github') && <AccountSettings />}</SettingsPanel>
       </div>
@@ -124,42 +125,82 @@ function CloneDialog({ onClose }: { onClose: () => void }) {
   </Modal>
 }
 
-function Preferences() {
-  const { settings, saveSettings } = useApp()
-  const [theme, setTheme] = useState<Theme>(settings.theme)
+function GeneralSettings() {
+  const { settings, updatePreferences } = useApp()
+  const [editorDraft, setEditorDraft] = useState<string>()
+  const editorEdited = useRef(false)
+  const editorRevision = useRef(0)
+  const [themeError, setThemeError] = useState<string>()
+  const [editorError, setEditorError] = useState<string>()
+  const picker = useAction()
+  const editor = editorDraft ?? settings.editor
+
+  function changeTheme(theme: Theme) {
+    setThemeError(undefined)
+    void updatePreferences({ theme }).then(
+      () => setThemeError(undefined),
+      error => setThemeError(errorText(error)),
+    )
+  }
+
+  async function changeEditor(path: string) {
+    const editor = path.trim()
+    const revision = ++editorRevision.current
+    editorEdited.current = false
+    setEditorDraft(editor)
+    setEditorError(undefined)
+    try {
+      await updatePreferences({ editor })
+      if (editorRevision.current === revision) setEditorDraft(undefined)
+    } catch (error) {
+      if (editorRevision.current === revision) setEditorError(errorText(error))
+    }
+  }
+
+  return <section className="settings-group">
+    <div className="section-top"><h2>常规</h2></div>
+    <div className="settings-rows">
+      <div className="settings-row"><strong>界面外观</strong><Segments choices={themes} value={settings.theme} label="界面外观" onChange={changeTheme} /></div>
+      <div className="settings-row"><div><strong>外部编辑器</strong><small>默认自动查找 VS Code。</small></div>
+        <div className="actions setting-editor">
+          <input aria-label="外部编辑器路径" aria-invalid={!!editorError} title={editor || undefined} value={editor}
+            placeholder="自动查找 VS Code" onChange={event => {
+              editorEdited.current = true
+              editorRevision.current++
+              setEditorDraft(event.target.value)
+              setEditorError(undefined)
+            }} onBlur={event => {
+              if (editorEdited.current) void changeEditor(event.currentTarget.value)
+            }} onKeyDown={event => {
+              if (event.key === 'Enter' && !event.nativeEvent.isComposing) {
+                event.preventDefault()
+                event.currentTarget.blur()
+              }
+            }} />
+          <Button disabled={!!picker.pending} onClick={() => void picker.run('选择编辑器', async () => {
+            const path = await open({ filters: [{ name: 'Windows 可执行文件', extensions: ['exe'] }] })
+            if (typeof path === 'string') await changeEditor(path)
+          })}>选择 EXE</Button>
+        </div>
+      </div>
+    </div>
+    <Message>{themeError}</Message><Message>{editorError || picker.error}</Message>
+  </section>
+}
+
+function NetworkSettings() {
+  const { settings, updatePreferences } = useApp()
   const [proxy, setProxy] = useState<Proxy>(settings.proxy)
-  const [editor, setEditor] = useState(settings.editor)
   const [diagnosis, setDiagnosis] = useState<Diagnostics>()
   const local = useAction()
   const custom = proxy.mode === 'http' || proxy.mode === 'socks5'
-  const generalDirty = theme !== settings.theme || editor !== settings.editor
   const networkDirty = proxy.mode !== settings.proxy.mode || proxy.host !== settings.proxy.host || proxy.port !== settings.proxy.port
 
-  async function save(network: boolean) {
-    const payload = network ? { theme: settings.theme, editor: settings.editor, proxy } : { theme, editor, proxy: settings.proxy }
-    const value = await local.run('保存偏好设置', () => request<Settings>('preferences', payload), '偏好设置已保存')
-    if (value) saveSettings(value)
-  }
-
-  return <>
-    <SettingsPanel id="general"><section className="settings-group">
-      <div className="section-top"><h2>常规</h2>
-        <Button disabled={!generalDirty || !!local.pending} onClick={() => void save(false)}><Save size={15} />保存</Button></div>
-      <div className="settings-rows">
-      <div className="settings-row"><strong>界面外观</strong><Segments choices={themes} value={theme} label="界面外观" onChange={setTheme} /></div>
-      <div className="settings-row"><div><strong>外部编辑器</strong><small>默认自动查找 VS Code。</small></div>
-        <div className="actions setting-editor"><input aria-label="外部编辑器路径" title={editor || undefined} value={editor} onChange={event => setEditor(event.target.value)} placeholder="自动查找 VS Code" />
-        <Button onClick={() => void local.run('选择编辑器', async () => {
-          const path = await open({ filters: [{ name: 'Windows 可执行文件', extensions: ['exe'] }] })
-          if (typeof path === 'string') setEditor(path)
-        })}>选择 EXE</Button></div></div>
-      </div>
-      <Message>{local.error}</Message><Message tone="notice">{local.notice}</Message>
-    </section></SettingsPanel>
-    <SettingsPanel id="network"><section className="settings-group">
-      <div className="section-top"><div><h2>网络</h2><p>代理用于 BlogManager 启动的网络进程。</p></div>
-        <Button disabled={!networkDirty || !!local.pending} onClick={() => void save(true)}><Save size={15} />保存</Button></div>
-      <div className="settings-rows">
+  return <section className="settings-group">
+    <div className="section-top"><div><h2>网络</h2><p>代理用于 BlogManager 启动的网络进程。</p></div>
+      <Button disabled={!networkDirty || !!local.pending} onClick={() => void local.run('保存代理设置',
+        () => updatePreferences({ proxy }), '代理设置已保存')}><Save size={15} />保存</Button></div>
+    <div className="settings-rows">
       <div className="settings-row"><strong>代理模式</strong><div className="setting-control">
         <Select label="代理模式" value={proxy.mode} options={proxyModes} onChange={mode => {
           setProxy({ ...proxy, mode })
@@ -169,19 +210,18 @@ function Preferences() {
       {custom && <div className="settings-row"><strong>代理地址</strong><div className="form-grid proxy-form setting-control"><Field label="代理主机"><input value={proxy.host} onChange={event => setProxy({ ...proxy, host: event.target.value })} placeholder="127.0.0.1" /></Field>
           <Field label="代理端口"><input type="number" min={1} max={65535} value={proxy.port || ''} onChange={event => setProxy({ ...proxy, port: Math.max(0, Math.min(65535, Number(event.target.value))) })} /></Field>
       </div></div>}
-      </div>
-      {proxy.mode === 'socks5' && <p className="muted">SOCKS5 适用于 Git 和工具下载器。gh 和 npm 请使用系统、直连或 HTTP 模式。</p>}
-      <div className="settings-row"><div><strong>GitHub 连通性</strong><small>{networkDirty ? '保存代理设置后可以测试。' : '分别测试 Git、GitHub CLI 和下载器。'}</small></div>
+    </div>
+    {proxy.mode === 'socks5' && <p className="muted">SOCKS5 适用于 Git 和工具下载器。gh 和 npm 请使用系统、直连或 HTTP 模式。</p>}
+    <div className="settings-row"><div><strong>GitHub 连通性</strong><small>{networkDirty ? '保存代理设置后可以测试。' : '分别测试 Git、GitHub CLI 和下载器。'}</small></div>
       <Button disabled={networkDirty || !!local.pending} onClick={() => void local.run('正在测试 GitHub 连通性', async () => {
         setDiagnosis(await request<Diagnostics>('diagnose'))
       })}><Network size={16} />测试连接</Button></div>
-      {diagnosis && <div className="diagnosis">{Object.entries(diagnosis).map(([name, result]) => <div key={name}>
-        <strong>{({ git: 'Git', gh: 'GitHub CLI', download: '下载器' })[name as keyof Diagnostics]}</strong>
-        <span className={result.ok ? 'text-success' : 'text-error'}>{result.ok ? '连接成功' : result.detail}</span>
-      </div>)}</div>}
-      <Message>{local.error}</Message><Message tone="notice">{local.notice}</Message>
-    </section></SettingsPanel>
-  </>
+    {diagnosis && <div className="diagnosis">{Object.entries(diagnosis).map(([name, result]) => <div key={name}>
+      <strong>{({ git: 'Git', gh: 'GitHub CLI', download: '下载器' })[name as keyof Diagnostics]}</strong>
+      <span className={result.ok ? 'text-success' : 'text-error'}>{result.ok ? '连接成功' : result.detail}</span>
+    </div>)}</div>}
+    <Message>{local.error}</Message><Message tone="notice">{local.notice}</Message>
+  </section>
 }
 
 function ToolsSettings() {

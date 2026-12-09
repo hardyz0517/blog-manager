@@ -10,6 +10,7 @@ export type Proxy = { mode: 'system' | 'direct' | 'http' | 'socks5'; host: strin
 export type FetchRecord = { timestamp: string; remote: string; tips: Record<string, string> }
 export type Repository = { root: string; name: string; fetched: FetchRecord | null; published: string | null; categories: Record<string, string> }
 export type Settings = { theme: Theme; proxy: Proxy; editor: string; repositories: Repository[]; active: string | null }
+export type PreferenceChanges = Partial<Pick<Settings, 'theme' | 'editor' | 'proxy'>>
 export type Profile = { blog: Section; docs: Section; moments: Section; branch: string; remote: string; website: string; workflow: string; previewScript: string }
 export type Section = { directory: string; template: string | null; extension: 'md' | 'mdx'; assets: string }
 export type Identity = { name: string; email: string }

@@ -46,6 +46,24 @@ impl Context {
         *current = updated.clone();
         Ok(updated)
     }
+    fn update_preferences(&self, changes: PreferenceChanges) -> Result<Settings> {
+        self.save(|settings| {
+            if let Some(theme) = changes.theme {
+                settings.theme = theme;
+            }
+            if let Some(proxy) = changes.proxy {
+                process::proxy_url(&proxy, "git")?;
+                settings.proxy = proxy;
+            }
+            if let Some(editor) = changes.editor {
+                if !editor.is_empty() {
+                    check_editor(Path::new(&editor))?;
+                }
+                settings.editor = editor;
+            }
+            Ok(())
+        })
+    }
     fn record(&self, expected: &Path, change: impl FnOnce(&mut Repository)) -> Result<()> {
         self.save(|settings| {
             let repo = settings
@@ -129,6 +147,13 @@ impl Drop for Job<'_> {
 }
 
 #[derive(Deserialize)]
+struct PreferenceChanges {
+    theme: Option<Theme>,
+    proxy: Option<Proxy>,
+    editor: Option<String>,
+}
+
+#[derive(Deserialize)]
 #[serde(
     tag = "action",
     rename_all = "camelCase",
@@ -136,11 +161,7 @@ impl Drop for Job<'_> {
 )]
 enum Request {
     Settings,
-    Preferences {
-        theme: Theme,
-        proxy: Proxy,
-        editor: String,
-    },
+    Preferences(PreferenceChanges),
     Bind {
         path: PathBuf,
     },
@@ -276,22 +297,7 @@ fn execute(ctx: &Context, request: Request, app: &AppHandle) -> Result<Value> {
     };
     match request {
         Request::Settings => encode(process::lock(&ctx.settings)?.clone()),
-        Request::Preferences {
-            theme,
-            proxy,
-            editor,
-        } => {
-            process::proxy_url(&proxy, "git")?;
-            if !editor.is_empty() {
-                check_editor(Path::new(&editor))?;
-            }
-            encode(ctx.save(|settings| {
-                settings.theme = theme;
-                settings.proxy = proxy;
-                settings.editor = editor;
-                Ok(())
-            })?)
-        }
+        Request::Preferences(changes) => encode(ctx.update_preferences(changes)?),
         Request::Bind { path } => {
             if !path.is_absolute() {
                 return Err(AppError::input("请选择本机仓库路径"));
@@ -714,4 +720,45 @@ pub fn run() {
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn partial_preferences_persist_without_overwriting_other_fields() {
+        let data = tempfile::tempdir().unwrap();
+        let settings_file = data.path().join("settings.json");
+        let editor = data.path().join("editor.exe");
+        fs::write(&editor, []).unwrap();
+        let context = Context::new(data.path().into(), data.path().join("tools")).unwrap();
+        let save = |payload| {
+            let Request::Preferences(changes) = serde_json::from_value(payload).unwrap() else {
+                unreachable!();
+            };
+            context.update_preferences(changes)
+        };
+
+        save(json!({ "action": "preferences", "editor": editor })).unwrap();
+        save(json!({
+            "action": "preferences",
+            "proxy": { "mode": "http", "host": "127.0.0.1", "port": 8080 }
+        }))
+        .unwrap();
+        fs::remove_file(&editor).unwrap();
+        save(json!({ "action": "preferences", "theme": "dark" })).unwrap();
+        assert!(save(json!({ "action": "preferences", "editor": "missing.exe" })).is_err());
+
+        let stored = config::read_settings(&settings_file).unwrap();
+        assert!(matches!(stored.theme, Theme::Dark));
+        assert_eq!(stored.editor, editor.to_str().unwrap());
+        assert_eq!(stored.proxy.port, 8080);
+
+        save(json!({ "action": "preferences", "editor": "" })).unwrap();
+        let stored = config::read_settings(&settings_file).unwrap();
+        assert!(stored.editor.is_empty());
+        assert!(matches!(stored.theme, Theme::Dark));
+        assert_eq!(stored.proxy.port, 8080);
+    }
 }

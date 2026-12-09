@@ -1,6 +1,6 @@
 import { createContext, useContext } from 'react'
 import type { useAction, useProgress } from '../hooks/useAsync'
-import type { Kind, Profile, Repository, Settings, Status } from '../services/api'
+import type { Kind, PreferenceChanges, Profile, Repository, Settings, Status } from '../services/api'
 
 export type Page = 'workspace' | 'content' | 'changes' | 'history' | 'settings'
 export type Location = { page: Page; kind?: Kind; path?: string }
@@ -17,6 +17,7 @@ export type AppState = {
   location: Location
   go: (location: Location) => void
   saveSettings: (value: Settings) => void
+  updatePreferences: (changes: PreferenceChanges) => Promise<void>
   reload: () => void
   revision: number
   create: (kind: Kind) => void

@@ -1,4 +1,4 @@
-import { lazy, Suspense, useEffect, useState } from 'react'
+import { lazy, Suspense, useEffect, useRef, useState } from 'react'
 import { getCurrentWindow } from '@tauri-apps/api/window'
 import { ArrowUpRight, CheckCircle2, GitBranch, Github, Globe, Plus, RefreshCw, X } from 'lucide-react'
 import { AppContext, type Location, type Page } from './context'
@@ -7,7 +7,7 @@ import { TitleBar } from './TitleBar'
 import { Button, Empty, IconButton, Message, Pending } from '../components/ui'
 import { ScrollArea } from '../components/ui/ScrollArea'
 import { useAction, useLoad, useProgress } from '../hooks/useAsync'
-import { githubUrl, repository, request, type Kind, type Profile, type Settings, type Status } from '../services/api'
+import { githubUrl, repository, request, type Kind, type PreferenceChanges, type Profile, type Settings, type Status } from '../services/api'
 import { Workspace } from '../pages/Workspace'
 import { Content } from '../pages/Content'
 import { CreateContent } from '../features/content/CreateContent'
@@ -22,10 +22,14 @@ export function App() {
   const [createKind, setCreateKind] = useState<Kind>()
   const [preview, setPreview] = useState(false)
   const [cached, setCached] = useState<Settings>()
+  const [preferences, setPreferences] = useState<PreferenceChanges>({})
+  const preferenceWrites = useRef(Promise.resolve())
   const [revision, setRevision] = useState(0)
   const sidebar = useSidebar()
   const settingsLoad = useLoad('settings', () => request<Settings>('settings').then(value => { setCached(value); return value }))
-  const settings = cached ?? settingsLoad.data
+  // A repository operation may return a snapshot taken before the latest preference write.
+  const storedSettings = cached ?? settingsLoad.data
+  const settings = storedSettings && { ...storedSettings, ...preferences }
   const repo = settings?.repositories.find(value => value.root === settings.active)
   const status = useLoad(repo?.root ?? null, () => repository<Status>(repo!.root, 'status'))
   const profile = useLoad(repo?.root ?? null, () => repository<Profile>(repo!.root, 'profile'))
@@ -40,6 +44,15 @@ export function App() {
     status.reload()
     profile.reload()
     setRevision(value => value + 1)
+  }
+
+  function updatePreferences(changes: PreferenceChanges) {
+    const write = preferenceWrites.current.then(async () => {
+      await request('preferences', changes)
+      setPreferences(current => ({ ...current, ...changes }))
+    })
+    preferenceWrites.current = write.catch(() => {})
+    return write
   }
 
   useEffect(() => {
@@ -108,7 +121,7 @@ export function App() {
 
   const context = settings && {
     settings, repo, status: status.data, statusError: status.error, statusLoading: status.loading,
-    profile: profile.data, action, events, location, go, saveSettings: setCached, reload, revision,
+    profile: profile.data, action, events, location, go, saveSettings: setCached, updatePreferences, reload, revision,
     create: setCreateKind, showPreview: () => setPreview(true),
   }
   const pages: Record<Page, React.ReactNode> = { workspace: <Workspace />, content: <Content />, changes: <Changes />, history: <HistoryPage />, settings: <SettingsPage /> }
