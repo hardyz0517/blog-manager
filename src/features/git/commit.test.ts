@@ -3,10 +3,10 @@ import * as api from '../../services/api'
 import { pushCommit, submitCommit } from './commit'
 
 const root = 'blog'
-const file: api.Change = { path: 'blog/kmp.md', index: 'A', worktree: 'M', oldPath: null, conflict: false, staged: null, unstaged: null }
+const file: api.Change = { path: 'blog/kmp.md', index: 'A', worktree: 'M', oldPath: null, conflict: false, staged: null, unstaged: null, indexRevision: null }
 const status: api.Status = {
   branch: 'main', head: 'previous', upstream: 'origin/main', remoteUrl: 'https://example.invalid/blog', publishBranch: 'origin/main',
-  ahead: 0, behind: 0, lastFetch: null, operation: null, changes: [file], defaultCommitMessage: '新增文章：KMP 算法详解',
+  ahead: 0, behind: 0, remoteTip: null, lastFetch: null, operation: null, changes: [file], defaultCommitMessage: '新增文章：KMP 算法详解',
 }
 const review = { branch: 'refs/heads/main', head: status.head, tree: 'staged-tree' }
 const snapshot = { review, files: [file] }

@@ -9,9 +9,9 @@ import { useLoad } from '../hooks/useAsync'
 import { githubUrl, kindLabel, kinds, repository, when, type Catalog, type Kind, type Entry } from '../services/api'
 
 const kindItems = {
-  blog: { icon: FileText, name: '写文章', description: 'Blog · MDX' },
-  docs: { icon: BookOpen, name: '记笔记', description: 'Docs · Markdown' },
-  moments: { icon: StickyNote, name: '发动态', description: 'Moments · Markdown' },
+  blog: { icon: FileText, name: '写文章' },
+  docs: { icon: BookOpen, name: '记笔记' },
+  moments: { icon: StickyNote, name: '发动态' },
 }
 
 export function Workspace() {
@@ -29,7 +29,7 @@ export function Workspace() {
   }
 
   if (!repo) return <div className="page workspace">
-    <ScrollArea label="工作台"><div className="workspace-grid"><section className="start-panel">
+    <ScrollArea label="工作台" className="workspace-empty-scroll"><div className="workspace-empty-state"><section className="start-panel">
       <div className="start-icon"><FolderGit2 size={25} strokeWidth={1.65} /></div>
       <h2>添加博客仓库</h2>
       <p>打开已有的本地仓库，或从 GitHub 克隆。绑定后即可创建内容、检查更改和发布博客。</p>
@@ -59,10 +59,10 @@ export function Workspace() {
           <div className="section-top"><h2>新建内容</h2></div>
           <div className="quick-create">
             {kinds.map(kind => {
-              const { icon: Icon, name, description } = kindItems[kind]
+              const { icon: Icon, name } = kindItems[kind]
               return <button key={kind} className="workspace-card quick-tile" onClick={() => create(kind)} disabled={!profile}>
                 <Icon size={17} strokeWidth={1.8} />
-                <span><strong>{name}</strong><small>{description}</small></span><ArrowRight size={15} aria-hidden />
+                <span><strong>{name}</strong></span><ArrowRight size={15} aria-hidden />
               </button>
             })}
           </div>

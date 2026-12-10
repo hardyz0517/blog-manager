@@ -45,7 +45,12 @@ export function Modal({ title, description, onClose, children, footer, wide = fa
   return <Dialog.Root open onOpenChange={open => { if (!open) onClose() }}>
     <Dialog.Portal>
       <Dialog.Overlay className="modal-overlay" />
-      <Dialog.Content className={`modal ${wide ? 'modal--wide' : ''} ${className}`} aria-describedby={description ? undefined : 'modal-assist'}>
+      <Dialog.Content className={`modal ${wide ? 'modal--wide' : ''} ${className}`} aria-describedby={description ? undefined : 'modal-assist'}
+        onOpenAutoFocus={event => {
+          if (!(event.currentTarget instanceof HTMLElement)) return
+          event.preventDefault()
+          event.currentTarget.focus({ preventScroll: true })
+        }}>
         <div className="modal-heading"><div><Dialog.Title title={title}>{title}</Dialog.Title>
           </div><Dialog.Close asChild><IconButton label="关闭"><X size={17} /></IconButton></Dialog.Close></div>
         <Dialog.Description id={description ? undefined : 'modal-assist'} title={description} className={description ? 'modal-description' : 'sr-only'}>{description ?? title}</Dialog.Description>

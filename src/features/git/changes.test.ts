@@ -2,10 +2,10 @@ import { describe, expect, it } from 'vitest'
 import type { Change, Status } from '../../services/api'
 import { changeLayer, indexChanged, matchesStagedChanges, type ReviewData } from './changes'
 
-const file: Change = { path: 'draft.md', index: 'M', worktree: 'M', oldPath: null, conflict: false, staged: null, unstaged: null }
+const file: Change = { path: 'draft.md', index: 'M', worktree: 'M', oldPath: null, conflict: false, staged: null, unstaged: null, indexRevision: null }
 const status: Status = {
   branch: 'main', head: 'previous', upstream: null, remoteUrl: null, publishBranch: 'origin/main',
-  ahead: null, behind: null, lastFetch: null, operation: null, changes: [file], defaultCommitMessage: null,
+  ahead: null, behind: null, remoteTip: null, lastFetch: null, operation: null, changes: [file], defaultCommitMessage: null,
 }
 const review: ReviewData = { review: { branch: 'refs/heads/main', head: status.head, tree: 'tree' }, files: [file] }
 

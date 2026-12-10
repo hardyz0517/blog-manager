@@ -9,17 +9,17 @@ export type Theme = 'light' | 'dark' | 'system'
 export type Proxy = { mode: 'system' | 'direct' | 'http' | 'socks5'; host: string; port: number }
 export type FetchRecord = { timestamp: string; remote: string; tips: Record<string, string> }
 export type Repository = { root: string; name: string; fetched: FetchRecord | null; published: string | null; publishedAt: string | null; categories: Record<string, string> }
-export type Settings = { theme: Theme; proxy: Proxy; editor: string; repositories: Repository[]; active: string | null }
-export type PreferenceChanges = Partial<Pick<Settings, 'theme' | 'editor' | 'proxy'>>
+export type Settings = { theme: Theme; proxy: Proxy; editor: string; autoFetch: boolean; repositories: Repository[]; active: string | null }
+export type PreferenceChanges = Partial<Pick<Settings, 'theme' | 'editor' | 'proxy' | 'autoFetch'>>
 export type Profile = { blog: Section; docs: Section; moments: Section; branch: string; remote: string; website: string; workflow: string; previewScript: string }
 export type Section = { directory: string; template: string | null; extension: 'md' | 'mdx'; assets: string }
 export type Identity = { name: string; email: string }
 
 type Stats = { added: number | null; deleted: number | null }
-export type Change = { path: string; oldPath: string | null; index: string; worktree: string; conflict: boolean; staged: Stats | null; unstaged: Stats | null }
+export type Change = { path: string; oldPath: string | null; index: string; worktree: string; conflict: boolean; staged: Stats | null; unstaged: Stats | null; indexRevision: string | null }
 export type Status = {
   branch: string; head: string | null; upstream: string | null; remoteUrl: string | null; publishBranch: string;
-  ahead: number | null; behind: number | null; lastFetch: string | null; operation: string | null; changes: Change[];
+  ahead: number | null; behind: number | null; remoteTip: string | null; lastFetch: string | null; operation: string | null; changes: Change[];
   defaultCommitMessage: string | null;
 }
 export type Layer = 'index' | 'worktree' | 'untracked'
@@ -30,7 +30,7 @@ export type History = { local: Commit[]; outgoing: Commit[]; incoming: Commit[] 
 
 export type Entry = { path: string; directory: string; title: string; labels: string[]; updated: number; draft: boolean; malformed: boolean }
 export type Catalog = {
-  entries: Entry[]; directories: string[]; categories: string[]; authors: Record<string, string>; tags: Record<string, string>;
+  entries: Entry[]; directory: string; directories: string[]; categories: string[]; authors: Record<string, string>; tags: Record<string, string>;
   defaultTags: Record<string, string[]>; date: string; recentCategory: string | null; extension: string;
 }
 export type NewContent = { kind: Kind; category: string; title: string; description: string; stem: string; date: string; authors: string[]; tags: string[]; draft: boolean; body: string }
@@ -63,6 +63,12 @@ export function repository<T>(root: string, action: string, params: Record<strin
 
 export function onProgress(callback: (progress: Progress) => void) {
   return listen<Progress>('operation-progress', ({ payload }) => callback(payload))
+}
+
+export type GitChange = { root: string; paths: string[]; all: boolean }
+
+export function onGitChange(callback: (change: GitChange) => void) {
+  return listen<GitChange>('git-change', ({ payload }) => callback(payload))
 }
 
 export function errorText(error: unknown) {

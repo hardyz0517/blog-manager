@@ -1,9 +1,11 @@
+import { getVersion } from '@tauri-apps/api/app'
 import { open } from '@tauri-apps/plugin-dialog'
 import * as Tabs from '@radix-ui/react-tabs'
 import * as Collapsible from '@radix-ui/react-collapsible'
-import { ArrowUpRight, ChevronRight, Download, ExternalLink, FolderOpen, FolderPlus, Github, Link2, Network, RefreshCw, Save, Unlink } from 'lucide-react'
-import { useRef, useState } from 'react'
+import { ArrowRightLeft, ArrowUpRight, ChevronRight, Download, ExternalLink, FolderOpen, FolderPlus, Github, Link2, Network, RefreshCw, Save, Unlink } from 'lucide-react'
+import { useEffect, useRef, useState } from 'react'
 import { useApp } from '../app/context'
+import { settingsSections, type SettingsSection } from '../app/settingsSections'
 import { Button, Empty, Field, IconButton, Message, Modal, Pending, Segments } from '../components/ui'
 import { Select } from '../components/ui/Select'
 import { ScrollArea } from '../components/ui/ScrollArea'
@@ -13,51 +15,64 @@ import { useAction, useLoad } from '../hooks/useAsync'
 import { baseName, displayPath, errorText, repository, request, type Auth, type Diagnostics, type Identity, type Proxy, type Settings, type Theme, type Tool } from '../services/api'
 
 const themes = [{ id: 'light', label: '浅色' }, { id: 'dark', label: '深色' }, { id: 'system', label: '跟随系统' }] as const
+const projectUrl = 'https://github.com/hardyz0517/blog-manager'
 const proxyModes = [
   { value: 'system', label: '跟随系统' },
   { value: 'direct', label: '直连' },
   { value: 'http', label: 'HTTP' },
   { value: 'socks5', label: 'SOCKS5' },
 ] as const
-const panels = [
-  { id: 'general', name: '常规' },
-  { id: 'repositories', name: '仓库' },
-  { id: 'network', name: '网络' },
-  { id: 'tools', name: '开发工具' },
-  { id: 'github', name: 'GitHub' },
-] as const
-type Panel = typeof panels[number]['id']
+export function SettingsPage({ section }: { section: SettingsSection }) {
+  const [visited, setVisited] = useState<SettingsSection[]>([section])
+  useEffect(() => {
+    setVisited(previous => previous.includes(section) ? previous : [...previous, section])
+  }, [section])
 
-export function SettingsPage() {
-  const { repo } = useApp()
-  const [panel, setPanel] = useState<Panel | null>(null)
-  const [visited, setVisited] = useState<Panel[]>([])
+  const opened = (id: SettingsSection) => section === id || visited.includes(id)
   return <div className="page settings-page">
-    <Tabs.Root className="settings-layout" orientation="vertical" value={panel ?? (repo ? 'general' : 'repositories')}
-      onValueChange={value => {
-        const match = panels.find(item => item.id === value)
-        if (!match) return
-        setPanel(match.id)
-        setVisited(previous => previous.includes(match.id) ? previous : [...previous, match.id])
-      }}>
-      <Tabs.List className="settings-tabs" aria-label="设置分类">
-        {panels.map(({ id, name }) => <Tabs.Trigger key={id} value={id}>{name}</Tabs.Trigger>)}
-      </Tabs.List>
-      <div className="settings-panels">
-        <SettingsPanel id="general"><GeneralSettings /></SettingsPanel>
-        <SettingsPanel id="repositories"><RepositorySettings /></SettingsPanel>
-        <SettingsPanel id="network"><NetworkSettings /></SettingsPanel>
-        <SettingsPanel id="tools">{visited.includes('tools') && <ToolsSettings />}</SettingsPanel>
-        <SettingsPanel id="github">{visited.includes('github') && <AccountSettings />}</SettingsPanel>
-      </div>
-    </Tabs.Root>
+    <SettingsPanel id="general"><GeneralSettings /></SettingsPanel>
+    <SettingsPanel id="repositories"><RepositorySettings /></SettingsPanel>
+    <SettingsPanel id="network"><NetworkSettings /></SettingsPanel>
+    <SettingsPanel id="tools">{opened('tools') && <ToolsSettings />}</SettingsPanel>
+    <SettingsPanel id="github">{opened('github') && <AccountSettings />}</SettingsPanel>
+    <SettingsPanel id="about">{opened('about') && <AboutSettings />}</SettingsPanel>
   </div>
 }
 
-function SettingsPanel({ id, children }: { id: Panel; children: React.ReactNode }) {
+function SettingsPanel({ id, children }: { id: SettingsSection; children: React.ReactNode }) {
   return <Tabs.Content value={id} forceMount className="settings-panel" tabIndex={-1}>
-    <ScrollArea label={panels.find(panel => panel.id === id)!.name}>{children}</ScrollArea>
+    <ScrollArea label={settingsSections[id].title}>{children}</ScrollArea>
   </Tabs.Content>
+}
+
+function AboutSettings() {
+  const { action } = useApp()
+  const version = useLoad('app-version', getVersion)
+
+  return <section className="settings-group">
+    <div className="settings-rows">
+      <div className="settings-row">
+        <strong>当前版本</strong>
+        {version.data ? <code>{version.data}</code>
+          : version.error ? <Button variant="plain" onClick={version.reload}>读取失败，重试</Button>
+            : <span className="muted" role="status">读取中…</span>}
+      </div>
+      <div className="settings-row">
+        <strong>使用说明</strong>
+        <Button variant="plain" disabled={!!action.pending} onClick={() =>
+          void action.run('打开使用说明', () => request('openUrl', { url: `${projectUrl}#readme` }))}>
+          查看说明<ArrowUpRight size={14} aria-hidden />
+        </Button>
+      </div>
+      <div className="settings-row">
+        <strong>GitHub 仓库</strong>
+        <Button variant="plain" disabled={!!action.pending} onClick={() =>
+          void action.run('打开 BlogManager 仓库', () => request('openUrl', { url: projectUrl }))}>
+          打开仓库<ArrowUpRight size={14} aria-hidden />
+        </Button>
+      </div>
+    </div>
+  </section>
 }
 
 function RepositorySettings() {
@@ -72,8 +87,13 @@ function RepositorySettings() {
     if (result) saveSettings(result)
   }
 
+  async function activate(root: string) {
+    const result = await action.run('切换仓库', () => request<Settings>('activate', { root }))
+    if (result) saveSettings(result)
+  }
+
   return <section className="settings-group">
-    <div className="section-top"><div><h2>博客仓库</h2><p>管理本机工作副本。</p></div>
+    <div className="section-top"><p>管理本机工作副本。</p>
       <div className="actions"><Button variant="outline" disabled={!!action.pending} onClick={() => setCloning(true)}><Link2 size={15} />克隆仓库</Button>
         <Button variant="primary" disabled={!!action.pending} onClick={() => void bind()}><FolderPlus size={16} />绑定本地仓库</Button></div></div>
     <div className="settings-rows">
@@ -83,6 +103,7 @@ function RepositorySettings() {
         <div className="actions">
           <Button variant="plain" title="打开本地目录" onClick={() => void action.run('打开目录', () => repository(item.root, 'reveal'))}><FolderOpen size={15} />打开目录</Button>
           <ActionMenu label={`${item.name} 的仓库操作`} items={[
+            ...(item.root === repo?.root ? [] : [{ label: '切换到此仓库', icon: <ArrowRightLeft size={15} />, disabled: !!action.pending, onSelect: () => void activate(item.root) }]),
             { label: '在编辑器中打开', icon: <ExternalLink size={15} />, onSelect: () => void action.run('打开编辑器', () => repository(item.root, 'openEditor')) },
             { label: '解绑仓库', icon: <Unlink size={15} />, disabled: !!action.pending, onSelect: async () => {
               const value = await action.run('解绑仓库', () => request<Settings>('unbind', { root: item.root }))
@@ -133,6 +154,7 @@ function GeneralSettings() {
   const [themeError, setThemeError] = useState<string>()
   const [editorError, setEditorError] = useState<string>()
   const picker = useAction()
+  const fetchPreference = useAction()
   const editor = editorDraft ?? settings.editor
 
   function changeTheme(theme: Theme) {
@@ -158,7 +180,6 @@ function GeneralSettings() {
   }
 
   return <section className="settings-group">
-    <div className="section-top"><h2>常规</h2></div>
     <div className="settings-rows">
       <div className="settings-row"><strong>界面外观</strong><Segments choices={themes} value={settings.theme} label="界面外观" onChange={changeTheme} /></div>
       <div className="settings-row"><div><strong>外部编辑器</strong><small>默认自动查找 VS Code。</small></div>
@@ -183,8 +204,14 @@ function GeneralSettings() {
           })}>选择 EXE</Button>
         </div>
       </div>
+      <div className="settings-row"><div><strong>自动 Fetch</strong><small>窗口在前台且仓库空闲时，约每 3 分钟获取一次远端状态。</small></div>
+        <Segments choices={[{ id: 'off', label: '关闭' }, { id: 'on', label: '开启' }]}
+          value={settings.autoFetch ? 'on' : 'off'} label="自动 Fetch" onChange={value => {
+            void fetchPreference.run('保存自动 Fetch 设置', () => updatePreferences({ autoFetch: value === 'on' }))
+          }} />
+      </div>
     </div>
-    <Message>{themeError}</Message><Message>{editorError || picker.error}</Message>
+    <Message>{themeError}</Message><Message>{editorError || picker.error}</Message><Message>{fetchPreference.error}</Message>
   </section>
 }
 
@@ -197,7 +224,7 @@ function NetworkSettings() {
   const networkDirty = proxy.mode !== settings.proxy.mode || proxy.host !== settings.proxy.host || proxy.port !== settings.proxy.port
 
   return <section className="settings-group">
-    <div className="section-top"><div><h2>网络</h2><p>代理用于 BlogManager 启动的网络进程。</p></div>
+    <div className="section-top"><p>代理用于 BlogManager 启动的网络进程。</p>
       <Button disabled={!networkDirty || !!local.pending} onClick={() => void local.run('保存代理设置',
         () => updatePreferences({ proxy }), '代理设置已保存')}><Save size={15} />保存</Button></div>
     <div className="settings-rows">
@@ -239,7 +266,7 @@ function ToolsSettings() {
   }
 
   return <section className="settings-group">
-    <div className="section-top"><div><h2>开发工具</h2><p>缺少时可下载经 SHA-256 校验的官方发行包。</p></div>
+    <div className="section-top"><p>缺少时可下载经 SHA-256 校验的官方发行包。</p>
       <IconButton label="重新检测工具" onClick={tools.reload}><RefreshCw size={16} /></IconButton></div>
     <div className="settings-rows">
       <Message>{tools.error || local.error}</Message>
@@ -271,7 +298,7 @@ function AccountSettings() {
   }
 
   return <section className="settings-group">
-    <div className="section-top"><div><h2>GitHub 与提交者</h2><p>通过 GitHub CLI 管理 HTTPS 推送凭据。</p></div>
+    <div className="section-top"><p>通过 GitHub CLI 管理 HTTPS 推送凭据。</p>
       <IconButton label="刷新 GitHub 登录状态" onClick={auth.reload}><RefreshCw size={16} /></IconButton></div>
     <div className="settings-rows">
       <div className="settings-row"><div><strong><Github size={16} />{auth.data?.account ?? 'GitHub'}</strong>

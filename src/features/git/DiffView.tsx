@@ -8,26 +8,9 @@ import { changeLayer, indexChanged } from './changes'
 
 const modes = [{ id: 'unified', label: '统一' }, { id: 'split', label: '分栏' }] as const
 const labels: Record<Layer, string> = { index: '已暂存', worktree: '未暂存', untracked: '未跟踪' }
-const states: Record<string, string> = { A: '新增', M: '修改', D: '删除', R: '重命名', C: '复制', T: '类型变化', U: '冲突', '?': '未跟踪' }
-
-export function FileLabel({ file, layer }: { file: Change; layer: Layer }) {
-  const code = file.conflict ? 'U' : layer === 'worktree' ? file.worktree : file.index
-  const path = file.oldPath && ['R', 'C'].includes(code) ? `${file.oldPath} → ${file.path}` : file.path
-  return <><span className={`file-code ${file.conflict || code === 'D' ? 'text-error' : ''}`} title={file.conflict ? '冲突' : states[code] ?? '有更改'}>{code}</span>
-    <span className="file-label"><strong title={baseName(file.path)}>{baseName(file.path)}</strong><small title={path}>{path}</small></span>
-  </>
-}
-
-export function LineStats({ stats }: { stats: Change['staged'] }) {
-  if (!stats || (!stats.added && !stats.deleted)) return null
-  return <span className="line-stats">
-    {!!stats.added && <span className="text-success">+{stats.added}</span>}
-    {!!stats.deleted && <span className="text-error">−{stats.deleted}</span>}
-  </span>
-}
 
 export const DiffView = memo(function DiffView({ root, file, revision = 0, commit, layer = 'index', onLayer, mode, onMode }: {
-  root: string; file: Change; revision?: number; commit?: string
+  root: string; file: Change; revision?: number | string; commit?: string
   layer?: Layer; onLayer?: (layer: Layer) => void
   mode: 'unified' | 'split'; onMode: (value: 'unified' | 'split') => void
 }) {

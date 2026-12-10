@@ -5,10 +5,9 @@ import { createStagingQueue } from './stagingQueue'
 import { indexChanged } from './changes'
 
 export function useStaging(root: string | undefined, action: ReturnType<typeof useAction>,
-  replaceStatus: (status: Status) => void, reloadStatus: () => void) {
+  readStatus: (root: string) => Promise<Status>, replaceStatus: (root: string, status: Status) => void, reloadStatus: () => void) {
   const session = useRef<{ root: string; queue: ReturnType<typeof createStagingQueue> }>(null)
   const [pending, setPending] = useState<{ root: string; checked: ReadonlyMap<string, boolean> }>()
-  const [finished, setFinished] = useState<{ root: string; versions: ReadonlyMap<string, number> }>()
 
   function stage(files: readonly Change[], staged: boolean) {
     if (!root || !files.length) return
@@ -39,17 +38,12 @@ export function useStaging(root: string | undefined, action: ReturnType<typeof u
       enqueue(queue)
       let reconciled = false
       try {
-        await queue.reconcile(() => repository<Status>(root, 'status'), status => {
+        await queue.reconcile(() => readStatus(root), status => {
           reconciled = true
-          replaceStatus(status)
+          replaceStatus(root, status)
         })
       } finally {
         if (!reconciled) reloadStatus()
-        setFinished(previous => {
-          const versions = new Map(previous?.root === root ? previous.versions : undefined)
-          for (const path of queue.touched) versions.set(path, (versions.get(path) ?? 0) + 1)
-          return { root, versions }
-        })
         session.current = null
         setPending(undefined)
       }
@@ -59,6 +53,5 @@ export function useStaging(root: string | undefined, action: ReturnType<typeof u
   return {
     stage,
     checked: pending?.root === root ? pending?.checked : undefined,
-    versions: finished?.root === root ? finished?.versions : undefined,
   }
 }

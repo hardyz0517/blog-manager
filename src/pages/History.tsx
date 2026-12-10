@@ -11,24 +11,25 @@ import { repository, when, type Change, type History } from '../services/api'
 const views = [{ id: 'local', label: '提交历史' }, { id: 'outgoing', label: '未推送' }, { id: 'incoming', label: '未拉取' }] as const
 
 export function HistoryPage() {
-  const { repo, revision, status } = useApp()
+  const { repo, status, statusLoading } = useApp()
   const [view, setView] = useState<'local' | 'outgoing' | 'incoming'>('local')
   const [selected, setSelected] = useState<string>()
   const [mode, setMode] = useState<'unified' | 'split'>('unified')
-  const history = useLoad(repo?.root ?? null, () => repository<History>(repo!.root, 'history'), revision)
+  const commits = JSON.stringify([status?.head, status?.publishBranch, status?.remoteTip, status?.ahead != null])
+  const history = useLoad(repo && status ? repo.root : null, () => repository<History>(repo!.root, 'history'), commits)
   const list = history.data?.[view] ?? []
   const commit = list.find(item => item.hash === selected) ?? list[0]
   if (!repo) return null
 
-  return <div className="page pane-page">
-    <div className="toolbar">
+  return <div className="page pane-page history-page">
+    <div className="toolbar history-toolbar">
       <Segments choices={views} value={view} label="提交范围" onChange={setView} />
       <span className="muted">最近 100 条{status?.lastFetch ? ` · Fetch ${when(status.lastFetch)}` : ''}</span>
     </div>
     <Message>{history.error}</Message>
     <Split label="调整提交列表宽度"
       left={<div className="pane-list"><ScrollArea label="提交列表">
-        {history.loading && !history.data ? <Skeleton label="加载提交历史" rows={5} /> : list.length === 0 ? <Empty title={view !== 'local' && !status?.lastFetch ? '请先获取远端状态' : '暂无提交'} /> :
+        {(history.loading || statusLoading) && !history.data ? <Skeleton label="加载提交历史" rows={5} /> : list.length === 0 ? <Empty title={view !== 'local' && status?.ahead == null ? '请先获取远端状态' : '暂无提交'} /> :
           list.map(item => <button key={item.hash} className={`history-row ${item.hash === commit?.hash ? 'selected' : ''}`} onClick={() => setSelected(item.hash)}>
             <GitCommitHorizontal size={16} /><span><strong title={item.subject}>{item.subject || '无提交说明'}</strong><small title={item.author}>{item.author} · {when(item.date)}</small></span>
             <code title={item.hash}>{item.hash.slice(0, 7)}</code>

@@ -1,10 +1,11 @@
 import { createContext, useContext } from 'react'
 import type { useAction, useProgress } from '../hooks/useAsync'
 import type { useStaging } from '../features/git/useStaging'
+import type { SettingsSection } from './settingsSections'
 import type { Kind, PreferenceChanges, Profile, Repository, Settings, Status } from '../services/api'
 
 export type Page = 'workspace' | 'content' | 'changes' | 'history' | 'settings'
-export type Location = { page: Page; kind?: Kind; path?: string }
+export type Location = { page: Page; kind?: Kind; path?: string; section?: SettingsSection }
 
 export type AppState = {
   settings: Settings
@@ -12,6 +13,8 @@ export type AppState = {
   status?: Status
   statusError?: string
   statusLoading: boolean
+  diffRevision: number
+  worktreeVersions?: ReadonlyMap<string, number>
   staging: ReturnType<typeof useStaging>
   profile?: Profile
   action: ReturnType<typeof useAction>

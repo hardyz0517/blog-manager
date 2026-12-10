@@ -17,7 +17,8 @@ export function SyncSummary() {
     {(conflicts || status.operation || divergence) && <div className="warning-inline" role="status"><AlertCircle size={15} />
       {conflicts ? '存在 Git 冲突' : status.operation ? `正在执行 Git ${status.operation}` : '本地与远端已分叉'}
     </div>}
-    <p className="muted sync-time">{status.lastFetch ? `最后 Fetch · ${when(status.lastFetch)}` : '尚未获取远端状态'}</p>
+    <p className="muted sync-time">{status.lastFetch ? `应用上次 Fetch · ${when(status.lastFetch)}`
+      : status.remoteTip ? '已读取本地远端跟踪引用' : '尚未获取远端状态'}</p>
     {statusError && <Message>{statusError}</Message>}
   </>
 }

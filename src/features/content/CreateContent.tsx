@@ -6,25 +6,32 @@ import { SelectField } from '../../components/ui/Select'
 import { useAction, useLoad } from '../../hooks/useAsync'
 import { kindLabel, repository, type Catalog, type Kind, type NewContent } from '../../services/api'
 
-export function CreateContent({ kind, onClose }: { kind: Kind; onClose: () => void }) {
+export function CreateContent({ kind, category, onClose, onCreated }: {
+  kind: Kind; category?: string; onClose: () => void; onCreated?: (path: string) => void
+}) {
   const { repo } = useApp()
   const catalog = useLoad(repo ? `${repo.root}:${kind}` : null, () => repository<Catalog>(repo!.root, 'catalog', { kind }))
   return <Modal title={`新建${kindLabel[kind]}`} onClose={onClose}>
     <Message>{catalog.error}</Message>
     {catalog.loading && <Pending />}
-    {catalog.data && <Form key={kind} kind={kind} catalog={catalog.data} onClose={onClose} />}
+    {catalog.data && <Form key={kind} kind={kind} catalog={catalog.data} initialCategory={category} onClose={onClose} onCreated={onCreated} />}
   </Modal>
 }
 
-function Form({ kind, catalog, onClose }: { kind: Kind; catalog: Catalog; onClose: () => void }) {
+function Form({ kind, catalog, initialCategory, onClose, onCreated }: {
+  kind: Kind; catalog: Catalog; initialCategory?: string; onClose: () => void; onCreated?: (path: string) => void
+}) {
   const { repo, reload, go, action } = useApp()
   const local = useAction()
   const moment = kind === 'moments'
+  const categories = initialCategory && !catalog.categories.includes(initialCategory)
+    ? [initialCategory, ...catalog.categories] : catalog.categories
   const [openEditor, setOpenEditor] = useState(!moment)
   const [form, setForm] = useState<NewContent>(() => {
     const preferred = kind === 'blog' ? 'life' : kind === 'docs' ? 'note' : ''
-    const category = (catalog.recentCategory != null && (!catalog.recentCategory || catalog.categories.includes(catalog.recentCategory)))
+    const defaultCategory = (catalog.recentCategory != null && (!catalog.recentCategory || catalog.categories.includes(catalog.recentCategory)))
       ? catalog.recentCategory : catalog.categories.includes(preferred) ? preferred : catalog.categories[0] ?? ''
+    const category = initialCategory ?? defaultCategory
     const authors = Object.keys(catalog.authors)
     return { kind, category, title: '', description: '', stem: '', date: catalog.date, authors: authors.length ? [authors[0]] : [],
       tags: catalog.defaultTags[category] ?? [], draft: false, body: '' }
@@ -38,7 +45,8 @@ function Form({ kind, catalog, onClose }: { kind: Kind; catalog: Catalog; onClos
     const path = await local.run('正在创建内容', () => repository<string>(repo.root, 'create', { input: form }))
     if (!path) return
     onClose()
-    go({ page: 'content', kind, path })
+    onCreated?.(path)
+    go({ page: 'content', kind })
     reload()
     if (openEditor) void action.run('打开编辑器', () => repository(repo.root, 'openEditor', { path }))
   }
@@ -50,8 +58,8 @@ function Form({ kind, catalog, onClose }: { kind: Kind; catalog: Catalog; onClos
     <div className="form-grid">
       {!moment && <SelectField label="分类" value={form.category}
         onChange={category => setForm(form => ({ ...form, category, tags: catalog.defaultTags[category] ?? [] }))}
-        options={[{ value: '', label: '目录根级' }, ...catalog.categories.map(path => ({ value: path, label: path, title: path }))]} />}
-      <Field label="日期与时区"><input required value={form.date} onChange={event => set('date', event.target.value)} spellCheck={false} /></Field>
+        options={[{ value: '', label: '目录根级' }, ...categories.map(path => ({ value: path, label: path, title: path }))]} />}
+      <Field label="时间"><input required value={form.date} onChange={event => set('date', event.target.value)} spellCheck={false} /></Field>
       {!moment && <Field label="文件名" detail={`.${catalog.extension} · 同名时追加序号`}><input value={form.stem}
         onChange={event => set('stem', event.target.value)} placeholder={`${kind === 'blog' ? 'post' : 'note'}-${form.date.slice(0, 10)}`} /></Field>}
       {kind === 'blog' && Object.keys(catalog.authors).length > 0 && <SelectField label="作者" value={form.authors[0] ?? ''}

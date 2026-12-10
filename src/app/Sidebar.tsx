@@ -1,10 +1,10 @@
 import * as Tooltip from '@radix-ui/react-tooltip'
-import { ArrowUpRight, BookOpenText, CircleHelp, Files, FolderGit2, GitPullRequest, History, LayoutGrid, PanelLeftClose, PanelLeftOpen, Plus, Settings, type LucideIcon } from 'lucide-react'
+import * as Tabs from '@radix-ui/react-tabs'
+import { ArrowLeft, BookOpenText, Files, GitPullRequest, History, LayoutGrid, PanelLeftClose, PanelLeftOpen, Settings, type LucideIcon } from 'lucide-react'
 import { useState, type ReactElement } from 'react'
-import { Button, IconButton } from '../components/ui'
-import { Select } from '../components/ui/Select'
-import { displayPath, type Repository } from '../services/api'
+import { IconButton } from '../components/ui'
 import type { Page } from './context'
+import { settingsSections } from './settingsSections'
 
 export const pageDetails = {
   workspace: { title: '工作台', icon: LayoutGrid },
@@ -33,13 +33,10 @@ export function useSidebar() {
   }
 }
 
-export function Sidebar({ collapsed, toggle, page, go, repo, repositories, changeCount, busy, activate, openGuide }: {
+export function Sidebar({ collapsed, toggle, page, go, changeCount, backFromSettings }: {
   collapsed: boolean; toggle: () => void; page: Page; go: (page: Page) => void
-  repo?: Repository; repositories: Repository[]; changeCount: number; busy: boolean
-  activate: (root: string) => void; openGuide: () => void
+  changeCount: number; backFromSettings: () => void
 }) {
-  const repositoryOptions = repositories.map(item => ({ value: item.root, label: item.name, title: displayPath(item.root) }))
-
   function pageButton(value: Page) {
     const { title, icon: Icon } = pageDetails[value]
     const count = value === 'changes' ? changeCount : 0
@@ -61,28 +58,28 @@ export function Sidebar({ collapsed, toggle, page, go, repo, repositories, chang
         {collapsed ? <PanelLeftOpen size={17} aria-hidden /> : <PanelLeftClose size={17} aria-hidden />}
       </IconButton>
     </div>
-    <div className="sidebar-group">
-      <div className="sidebar-label sidebar-text">仓库</div>
-      {repo ? <SidebarTip label={repo.name} enabled={collapsed}>
-        <div className="repo-picker">
-          <Select label={`当前仓库 · ${repo.name}`} value={repo.root} title={collapsed ? undefined : displayPath(repo.root)}
-            disabled={busy} icon={<FolderGit2 size={17} aria-hidden />} onChange={activate} options={repositoryOptions} />
-        </div>
-      </SidebarTip> : <SidebarTip label="添加仓库" enabled={collapsed}>
-        <Button className="repo-add" aria-label="添加仓库" onClick={() => go('settings')}>
-          <FolderGit2 size={17} aria-hidden /><span className="sidebar-text">添加仓库</span><Plus size={14} aria-hidden />
-        </Button>
-      </SidebarTip>}
-    </div>
-    <nav className="sidebar-primary" aria-label="主导航">{mainPages.map(pageButton)}</nav>
-    <nav className="sidebar-end" aria-label="辅助导航">
-      <SidebarTip label="使用说明" enabled={collapsed}>
-        <button type="button" className="sidebar-link guide-link" aria-label="使用说明" onClick={openGuide}>
-          <CircleHelp size={17} aria-hidden /><span className="sidebar-text">使用说明</span><ArrowUpRight size={13} aria-hidden />
-        </button>
-      </SidebarTip>
-      {pageButton('settings')}
-    </nav>
+    {page === 'settings' ? <>
+      <div className="sidebar-group">
+        <SidebarTip label="返回" enabled={collapsed}>
+          <button type="button" className="sidebar-link settings-back" aria-label="返回" onClick={backFromSettings}>
+            <ArrowLeft size={17} aria-hidden /><span className="sidebar-text">返回</span>
+          </button>
+        </SidebarTip>
+      </div>
+      <div className="sidebar-label sidebar-text">设置</div>
+      <Tabs.List className="sidebar-primary settings-nav" aria-label="设置分类">
+        {Object.entries(settingsSections).map(([id, { label, icon: Icon }]) =>
+          <SidebarTip key={id} label={label} enabled={collapsed}>
+            <Tabs.Trigger className="sidebar-link" value={id} aria-label={label}>
+              <Icon size={17} strokeWidth={1.8} aria-hidden /><span className="sidebar-text">{label}</span>
+            </Tabs.Trigger>
+          </SidebarTip>
+        )}
+      </Tabs.List>
+    </> : <>
+      <nav className="sidebar-primary" aria-label="主导航">{mainPages.map(pageButton)}</nav>
+      <nav className="sidebar-end" aria-label="辅助导航">{pageButton('settings')}</nav>
+    </>}
   </aside>
 }
 

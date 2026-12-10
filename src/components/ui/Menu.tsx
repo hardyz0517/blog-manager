@@ -1,6 +1,7 @@
+import * as ContextMenu from '@radix-ui/react-context-menu'
 import * as Menu from '@radix-ui/react-dropdown-menu'
 import { Ellipsis } from 'lucide-react'
-import type { ReactNode } from 'react'
+import type { ReactElement, ReactNode } from 'react'
 import { IconButton } from './index'
 
 export type MenuItem = { label: string; icon?: ReactNode; onSelect: () => void; disabled?: boolean; destructive?: boolean }
@@ -15,4 +16,16 @@ export function ActionMenu({ label, items, trigger }: { label: string; items: Me
       </Menu.Content>
     </Menu.Portal>
   </Menu.Root>
+}
+
+export function ContextActionMenu({ items, children }: { items: MenuItem[]; children: ReactElement }) {
+  return <ContextMenu.Root modal={false}>
+    <ContextMenu.Trigger asChild>{children}</ContextMenu.Trigger>
+    <ContextMenu.Portal>
+      <ContextMenu.Content className="select-popup action-menu context-menu" collisionPadding={10}>
+        {items.map(item => <ContextMenu.Item key={item.label} disabled={item.disabled} onSelect={item.onSelect}
+          className={`menu-item ${item.destructive ? 'text-error' : ''}`}>{item.icon}{item.label}</ContextMenu.Item>)}
+      </ContextMenu.Content>
+    </ContextMenu.Portal>
+  </ContextMenu.Root>
 }
