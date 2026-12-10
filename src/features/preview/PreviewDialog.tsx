@@ -79,7 +79,9 @@ export function PreviewDialog({ onClose }: { onClose: () => void }) {
         <h3>预览环境</h3>
         {info ? <>
           <SettingRow title="Node.js" description={`${info.nodeVersion ?? info.missing ?? '缺少兼容版本'} · 要求 ${info.requirement}`}>
-            {operation === 'node' ? <Button onClick={() => void preview.cancelNode()}>取消下载</Button>
+            {operation === 'node' ? <Button disabled={!preview.canCancelDownload} onClick={() => void preview.cancelNode()}>
+              {preview.cancellingDownload ? '取消中…' : '取消下载'}
+            </Button>
               : info.nodeVersion ? <span className="muted">就绪</span>
                 : <Button disabled={!preview.canDownload} onClick={() => void preview.installNode()}><Download size={15} />下载便携 Node.js</Button>}
           </SettingRow>

@@ -17,6 +17,10 @@ use std::{
     time::{Duration, Instant},
 };
 
+const DEVICE_AUTH_URL: &str = "https://github.com/login/device";
+const DEVICE_CODE_TIMEOUT: Duration = Duration::from_secs(30);
+const DEVICE_AUTH_TIMEOUT: Duration = Duration::from_secs(900);
+
 #[derive(Serialize)]
 pub struct Tool {
     name: &'static str,
@@ -199,6 +203,19 @@ fn plaintext_credential() -> bool {
             .is_some()
 }
 
+fn device_code(line: &str) -> Option<&str> {
+    let (_, code) = line.split_once("First copy your one-time code:")?;
+    let code = code.trim();
+    let bytes = code.as_bytes();
+    (bytes.len() == 9
+        && bytes[4] == b'-'
+        && bytes[..4]
+            .iter()
+            .chain(&bytes[5..])
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit()))
+    .then_some(code)
+}
+
 pub fn login(
     tools: &Path,
     cwd: &Path,
@@ -231,6 +248,8 @@ pub fn login(
             "--web",
             "--skip-ssh-key",
         ])
+        .env_remove("GH_FORCE_TTY")
+        .env_remove("CLICOLOR_FORCE")
         .stdout(Stdio::from(writer.try_clone()?))
         .stderr(Stdio::from(writer))
         .spawn()?;
@@ -246,29 +265,45 @@ pub fn login(
         }
     });
     let start = Instant::now();
+    let mut code_received = false;
     let status = loop {
-        if cancel.load(Ordering::Relaxed) || start.elapsed() > Duration::from_secs(900) {
+        let elapsed = start.elapsed();
+        let stop = if cancel.load(Ordering::Relaxed) {
+            Some(AppError::new("cancelled", "设备授权已取消"))
+        } else if !code_received && elapsed >= DEVICE_CODE_TIMEOUT {
+            Some(AppError::new(
+                "network",
+                "30 秒内未收到 GitHub 设备码。请检查机房是否能访问 github.com，以及应用的网络与代理设置。",
+            ))
+        } else if elapsed >= DEVICE_AUTH_TIMEOUT {
+            Some(AppError::new(
+                "auth",
+                "等待浏览器授权超时，请重新获取设备码",
+            ))
+        } else {
+            None
+        };
+        if let Some(error) = stop {
             let _ = child.kill();
             let _ = child.wait();
-            return Err(AppError::new("cancelled", "设备授权已取消或超时"));
+            return Err(error);
         }
         if let Ok(line) = rx.recv_timeout(Duration::from_millis(150)) {
-            let code = line.split_whitespace().find(|word| {
-                let b = word.as_bytes();
-                b.len() == 9
-                    && b[4] == b'-'
-                    && b.iter()
-                        .enumerate()
-                        .all(|(i, b)| i == 4 || b.is_ascii_uppercase() || b.is_ascii_digit())
-            });
-            if let Some(code) = code {
-                send(Progress {
-                    job: "auth".into(),
-                    stage: "device",
-                    received: 0,
-                    total: None,
-                    detail: code.into(),
-                });
+            if !code_received {
+                if let Some(code) = device_code(&line) {
+                    code_received = true;
+                    let progress = |stage| Progress {
+                        job: "auth".into(),
+                        stage,
+                        received: 0,
+                        total: None,
+                        detail: code.into(),
+                    };
+                    send(progress("device"));
+                    if open::that_detached(DEVICE_AUTH_URL).is_err() {
+                        send(progress("browserUnavailable"));
+                    }
+                }
             }
         }
         if let Some(status) = child.try_wait()? {
@@ -285,7 +320,11 @@ pub fn login(
     if !status.success() {
         return Err(AppError::new(
             "auth",
-            "设备授权未完成。请检查浏览器、代理和 GitHub CLI 版本，再重试",
+            if code_received {
+                "GitHub 设备授权未完成。请检查浏览器中的授权结果和应用的网络设置，再重试。"
+            } else {
+                "GitHub CLI 未能获取设备码。请检查网络与代理设置，以及 GitHub CLI 版本。"
+            },
         ));
     }
     Ok(auth(tools, cwd, proxy))
@@ -715,4 +754,26 @@ pub fn github_slug(remote: &str) -> Option<String> {
                     .all(|c| c.is_ascii_alphanumeric() || "_.-".contains(c))
         }))
     .then(|| repo.to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::device_code;
+
+    #[test]
+    fn reads_the_device_code_from_gh_without_forwarding_other_output() {
+        assert_eq!(
+            device_code("! First copy your one-time code: ABCD-1234\r"),
+            Some("ABCD-1234")
+        );
+        assert_eq!(device_code("unexpected output: ABCD-1234"), None);
+        assert_eq!(
+            device_code("! First copy your one-time code: aBCD-1234"),
+            None
+        );
+        assert_eq!(
+            device_code("! First copy your one-time code: ABCD-1234 extra"),
+            None
+        );
+    }
 }

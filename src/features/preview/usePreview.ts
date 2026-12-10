@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { useLoad, type useProgress } from '../../hooks/useAsync'
 import { errorText, repository, request, type PreviewInfo, type PreviewSnapshot } from '../../services/api'
+import type { useToolDownloads } from '../tools/useToolDownloads'
 import { previewBusy, previewForRepository } from './previewState'
 
 type Operation = 'start' | 'stop' | 'restart' | 'install' | 'node'
@@ -19,8 +20,9 @@ async function waitForStop(previous: PreviewSnapshot) {
   throw new Error('仍在等待进程退出，请稍后刷新状态')
 }
 
-export function usePreview(root: string | undefined, refresh: number, events: ReturnType<typeof useProgress>) {
-  const environment = useLoad(root ?? null, () => repository<PreviewInfo>(root!, 'previewInfo'), refresh)
+export function usePreview(root: string | undefined, refresh: number, events: ReturnType<typeof useProgress>,
+  toolDownloads: ReturnType<typeof useToolDownloads>) {
+  const environment = useLoad(root ?? null, () => repository<PreviewInfo>(root!, 'previewInfo'), refresh + toolDownloads.revision)
   const status = useLoad(root ?? null, readSnapshot)
   const snapshot = previewForRepository(status.data, root)
   const active = previewBusy(snapshot)
@@ -28,7 +30,9 @@ export function usePreview(root: string | undefined, refresh: number, events: Re
   const [failure, setFailure] = useState<Feedback>()
   const [feedback, setFeedback] = useState<Feedback>()
   const lock = useRef(false)
-  const operation = inFlight?.root === root ? inFlight?.operation : undefined
+  const nodeDownload = toolDownloads.downloads.node
+  const ownOperation = inFlight?.root === root ? inFlight?.operation : undefined
+  const operation = ownOperation ?? (root && !active && nodeDownload?.pending ? 'node' : undefined)
   const info = environment.data
   const ready = !!info?.nodeVersion && info.dependenciesCurrent
   const refreshEnvironment = environment.reload
@@ -90,18 +94,14 @@ export function usePreview(root: string | undefined, refresh: number, events: Re
   }
 
   function installNode() {
-    if (active || !info || info.nodeVersion || !status.data || status.error) return
-    return run('node', async root => {
-      events.reset('node')
-      await request('install', { name: 'node', root })
-      refreshEnvironment()
-    })
+    if (active || nodeDownload?.pending || !info || info.nodeVersion || !status.data || status.error) return
+    return run('node', root => toolDownloads.install('node', root))
   }
 
   async function cancelNode() {
     if (!root || operation !== 'node') return
     try {
-      await request('cancel', { job: 'node' })
+      await toolDownloads.cancel('node')
     } catch (error) {
       setFeedback({ root, error: errorText(error) })
     }
@@ -140,13 +140,15 @@ export function usePreview(root: string | undefined, refresh: number, events: Re
   else label = ready ? '未启动' : '环境未就绪'
 
   return {
-    info, snapshot, ready, label, issue, failed, needsInstall, operation, busy: !!inFlight,
+    info, snapshot, ready, label, issue, failed, needsInstall, operation, busy: !!inFlight || operation === 'node',
     loading: operation !== undefined || snapshot?.phase === 'starting' || snapshot?.phase === 'installing'
       || (!issue && (!status.data || !info)),
     running: snapshot?.phase === 'running',
     canStart: ready && !!status.data && !status.error && !active && !inFlight,
     canInstall: !!info?.nodeVersion && !!status.data && !status.error && !active && !inFlight,
-    canDownload: !!info && !info.nodeVersion && !!status.data && !status.error && !active && !inFlight,
+    canDownload: !!info && !info.nodeVersion && !!status.data && !status.error && !active && !inFlight && !nodeDownload?.pending,
+    canCancelDownload: !!nodeDownload?.pending && !nodeDownload.cancelling && !!events.progress.node && events.progress.node.stage !== 'done',
+    cancellingDownload: !!nodeDownload?.cancelling,
     canStop: active && !inFlight,
     progress: operation === 'node' ? events.progress.node : undefined,
     feedback: feedback?.root === root ? feedback?.error : undefined,

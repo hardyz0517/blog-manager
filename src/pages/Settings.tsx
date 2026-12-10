@@ -11,6 +11,7 @@ import { Select } from '../components/ui/Select'
 import { ScrollArea } from '../components/ui/ScrollArea'
 import { ActionMenu } from '../components/ui/Menu'
 import { ConfirmDialog } from '../components/ui/ConfirmDialog'
+import { installableTools } from '../features/tools/useToolDownloads'
 import { useAction, useLoad } from '../hooks/useAsync'
 import { baseName, displayPath, errorText, repository, request, type Auth, type Diagnostics, type Identity, type Proxy, type Settings, type Theme, type Tool } from '../services/api'
 
@@ -252,33 +253,38 @@ function NetworkSettings() {
 }
 
 function ToolsSettings() {
-  const { repo, events } = useApp()
-  const local = useAction()
-  const tools = useLoad('tools', () => request<Tool[]>('tools'))
-  const [job, setJob] = useState<string>()
-  const progress = job && events.progress[job]
-  async function install(name: string) {
-    events.reset(name)
-    setJob(name)
-    await local.run(`安装 ${name}`, () => request('install', { name, root: name === 'node' ? repo?.root : undefined }))
-    tools.reload()
-    setJob(undefined)
-  }
+  const { repo, events, toolDownloads } = useApp()
+  const tools = useLoad('tools', () => request<Tool[]>('tools'), toolDownloads.revision)
 
   return <section className="settings-group">
     <div className="section-top"><p>缺少时可下载经 SHA-256 校验的官方发行包。</p>
       <IconButton label="重新检测工具" onClick={tools.reload}><RefreshCw size={16} /></IconButton></div>
     <div className="settings-rows">
-      <Message>{tools.error || local.error}</Message>
+      <Message>{tools.error}</Message>
       {tools.loading && !tools.data && <Pending />}
-      {tools.data?.map(tool => <div className="settings-row" key={tool.name}>
-        <div><strong>{{ git: 'Git', gh: 'GitHub CLI', node: 'Node.js', npm: 'npm', WebView2: 'WebView2' }[tool.name] ?? tool.name}{tool.version && <code>{tool.version}</code>}</strong>
-          <small title={tool.path ?? undefined}>{tool.path ? `${/[\\/]tools[\\/](git|gh|node)[\\/]/i.test(tool.path) ? '应用目录' : '系统路径'} · ${tool.path}` : tool.error ?? 'Windows 运行时'}</small></div>
-        {!tool.version && ['git', 'gh', 'node'].includes(tool.name) && <Button disabled={!!job} onClick={() => void install(tool.name)}><Download size={16} />下载安装</Button>}
-      </div>)}
-      {job && <div className="settings-row download-progress"><div><strong>{progress ? progress.detail : '正在准备…'}</strong>
-        {progress && progress.total ? <progress value={progress.received} max={progress.total} /> : <progress />}</div>
-        <Button onClick={() => request('cancel', { job }).catch(() => {})}>取消</Button></div>}
+      {tools.data?.map(tool => {
+        const label = { git: 'Git', gh: 'GitHub CLI', node: 'Node.js', npm: 'npm', WebView2: 'WebView2' }[tool.name] ?? tool.name
+        const name = installableTools.find(name => name === tool.name)
+        const download = name && toolDownloads.downloads[name]
+        const progress = name && events.progress[name]
+        return <div className="settings-row" key={tool.name}>
+          <div><strong>{label}{tool.version && <code>{tool.version}</code>}</strong>
+            <small title={tool.path ?? undefined}>{tool.path ? `${/[\\/]tools[\\/](git|gh|node)[\\/]/i.test(tool.path) ? '应用目录' : '系统路径'} · ${tool.path}` : tool.error ?? 'Windows 运行时'}</small>
+            {download?.pending && <div className="download-progress">
+              <small role="status">{progress?.detail ?? '正在准备…'}</small>
+              <progress aria-label={`${label} 下载进度`} value={progress?.total ? progress.received : undefined} max={progress?.total ?? undefined} />
+            </div>}
+            <Message>{download?.error}</Message>
+          </div>
+          {name && (download?.pending
+            ? <Button aria-label={`取消下载 ${label}`} disabled={download.cancelling || !progress || progress.stage === 'done'}
+              onClick={() => void toolDownloads.cancel(name).catch(() => {})}>{download.cancelling ? '取消中…' : '取消'}</Button>
+            : !tool.version && <Button aria-label={`下载安装 ${label}`}
+              onClick={() => void toolDownloads.install(name, name === 'node' ? repo?.root : undefined).catch(() => {})}>
+              <Download size={16} />下载安装
+            </Button>)}
+        </div>
+      })}
     </div>
   </section>
 }
@@ -286,15 +292,20 @@ function ToolsSettings() {
 function AccountSettings() {
   const { repo, settings, events } = useApp()
   const local = useAction()
+  const browser = useAction()
   const auth = useLoad(`auth:${JSON.stringify(settings.proxy)}`, () => request<Auth>('auth'))
   const identity = useLoad(repo?.root ?? null, () => repository<Identity>(repo!.root, 'identity'))
   const [logout, confirmLogout] = useState(false)
-  const deviceCode = local.pending === 'GitHub 设备授权' ? events.progress.auth?.detail : undefined
+  const authorizing = local.pending === 'GitHub 设备授权'
+  const authorization = authorizing ? events.progress.auth : undefined
+  const deviceUrl = 'https://github.com/login/device'
 
   async function login() {
     events.reset('auth')
-    await local.run('GitHub 设备授权', () => request('login'))
-    auth.reload()
+    browser.clear()
+    const result = await local.run('GitHub 设备授权', () => request<Auth>('login'))
+    if (result) auth.replace(result)
+    events.reset('auth')
   }
 
   return <section className="settings-group">
@@ -303,14 +314,18 @@ function AccountSettings() {
     <div className="settings-rows">
       <div className="settings-row"><div><strong><Github size={16} />{auth.data?.account ?? 'GitHub'}</strong>
         <small>{auth.loading ? '正在检查登录状态…' : auth.data?.account ? '已认证' : '未能验证登录状态'}</small></div>
-        {local.pending === 'GitHub 设备授权' ? <Button onClick={() => request('cancel', { job: 'auth' }).catch(() => {})}>取消授权</Button> :
+        {authorizing ? <Button onClick={() => request('cancel', { job: 'auth' }).catch(() => {})}>取消授权</Button> :
           auth.data?.account ? <Button disabled={!!local.pending} onClick={() => confirmLogout(true)}>退出并清理凭据</Button> :
             <div className="actions"><Button disabled={!!local.pending} onClick={() => confirmLogout(true)}>清理本机凭据</Button>
               <Button disabled={!!local.pending || auth.loading} onClick={() => void login()}>浏览器授权</Button></div>}
       </div>
-      {deviceCode && <div className="device-code"><span>在 GitHub 设备授权页输入</span><strong>{deviceCode}</strong><Button onClick={() => request('openUrl', { url: 'https://github.com/login/device' }).catch(() => {})}>打开授权页<ArrowUpRight size={14} /></Button></div>}
-      {local.pending && <Pending label={local.pending} />}
-      {(auth.error || auth.data?.error) && !auth.loading && <Collapsible.Root className="diagnostic-detail">
+      {authorization && <>
+        <div className="device-code"><span>在 GitHub 设备授权页输入</span><strong>{authorization.detail}</strong>
+          <Button disabled={!!browser.pending} onClick={() => void browser.run('打开授权页', () => request('openUrl', { url: deviceUrl }))}>打开授权页<ArrowUpRight size={14} /></Button></div>
+        {(authorization.stage === 'browserUnavailable' || browser.error) && <Message tone="notice">浏览器启动失败，请手动打开 {deviceUrl}。</Message>}
+      </>}
+      {local.pending && <Pending label={authorizing ? authorization ? '正在等待浏览器授权…' : '正在向 GitHub 获取设备码…' : local.pending} />}
+      {(auth.error || auth.data?.error) && !auth.loading && !authorizing && <Collapsible.Root className="diagnostic-detail">
         <Collapsible.Trigger className="disclosure-trigger"><ChevronRight size={14} />查看登录诊断</Collapsible.Trigger>
         <Collapsible.Content className="disclosure-content"><pre>{auth.error || auth.data?.error}</pre></Collapsible.Content>
       </Collapsible.Root>}

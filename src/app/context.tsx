@@ -1,6 +1,7 @@
 import { createContext, useContext } from 'react'
 import type { useAction, useProgress } from '../hooks/useAsync'
 import type { useStaging } from '../features/git/useStaging'
+import type { useToolDownloads } from '../features/tools/useToolDownloads'
 import type { SettingsSection } from './settingsSections'
 import type { Kind, PreferenceChanges, Profile, Repository, Settings, Status } from '../services/api'
 
@@ -19,6 +20,7 @@ export type AppState = {
   profile?: Profile
   action: ReturnType<typeof useAction>
   events: ReturnType<typeof useProgress>
+  toolDownloads: ReturnType<typeof useToolDownloads>
   location: Location
   go: (location: Location) => void
   saveSettings: (value: Settings) => void

@@ -476,7 +476,8 @@ progress { accent-color: var(--primary); max-width: 100%; }
 .diagnostic-detail { padding-block: var(--space-2); color: var(--muted); }
 .disclosure-trigger { display: inline-flex; align-items: center; gap: 4px; min-height: 26px; }
 .diagnostic-detail pre { padding: 4px 8px; background: var(--secondary); }
-.download-progress progress { display: block; margin-top: var(--space-2); }
+.download-progress { margin-top: var(--space-2); }
+.download-progress progress { display: block; }
 .device-code { display: flex; align-items: center; gap: var(--space-2); padding: var(--space-2) 0; }
 .device-code strong { font: 650 16px var(--mono); }
 

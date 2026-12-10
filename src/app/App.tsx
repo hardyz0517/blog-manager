@@ -19,6 +19,7 @@ import { PreviewProvider } from '../features/preview/PreviewProvider'
 import { useStaging } from '../features/git/useStaging'
 import { useGitStatus } from '../features/git/useGitStatus'
 import { useAutoFetch } from '../features/git/useAutoFetch'
+import { useToolDownloads } from '../features/tools/useToolDownloads'
 
 const Changes = lazy(() => import('../pages/Changes').then(module => ({ default: module.Changes })))
 const HistoryPage = lazy(() => import('../pages/History').then(module => ({ default: module.HistoryPage })))
@@ -54,6 +55,7 @@ export function App() {
   useAutoFetch(repo?.root, !!settings?.autoFetch && !!status.data?.remoteUrl,
     foreground && !action.pending && !status.loading, status.data?.lastFetch, status.refreshFetched)
   const events = useProgress()
+  const toolDownloads = useToolDownloads(events.reset)
   const clearFeedback = action.clear
   const refreshProfile = profile.reload
 
@@ -171,7 +173,7 @@ export function App() {
     settings, repo, status: status.data, statusError: status.error, statusLoading: status.loading,
     diffRevision: status.revision ?? 0, worktreeVersions: status.paths,
     staging,
-    profile: profile.data, action, events, location, go, saveSettings: setCached, updatePreferences, reload, revision,
+    profile: profile.data, action, events, toolDownloads, location, go, saveSettings: setCached, updatePreferences, reload, revision,
     create: setCreateKind, showPreview: () => setPreview(true),
   }
   const pages: Record<Page, React.ReactNode> = { workspace: <Workspace />, content: <Content />, changes: <Changes />, history: <HistoryPage />, settings: <SettingsPage section={settingsSection} /> }
@@ -184,7 +186,7 @@ export function App() {
     <main className="main">
       {!context ? <div className="page">
         {settingsLoad.error ? <><Message>{settingsLoad.error}</Message><Button onClick={settingsLoad.reload}>重试</Button></> : <Pending />}
-      </div> : <AppContext.Provider value={context}><PreviewProvider root={repo?.root} refresh={revision} events={events}>
+      </div> : <AppContext.Provider value={context}><PreviewProvider root={repo?.root} refresh={revision} events={events} toolDownloads={toolDownloads}>
         {action.error && <div className="global-message">
           <ScrollArea label="操作错误"><Message>{action.error}</Message></ScrollArea>
           <IconButton label="关闭错误提示" onClick={clearFeedback}><X size={14} /></IconButton>
