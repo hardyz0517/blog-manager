@@ -3,9 +3,12 @@ use crate::{
     content, deployment, environment, git,
     preview::{self, Preview},
     process::{self, AppError, Result},
+    watch,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
 use std::{
     collections::BTreeMap,
     fs,
@@ -22,6 +25,8 @@ struct Context {
     tools: PathBuf,
     settings: Mutex<Settings>,
     repository_write: Mutex<()>,
+    remote_sync: Mutex<()>,
+    watcher: Mutex<Option<notify::RecommendedWatcher>>,
     jobs: Mutex<BTreeMap<String, Arc<AtomicBool>>>,
     preview: Preview,
 }
@@ -35,6 +40,8 @@ impl Context {
             tools,
             jobs: Mutex::default(),
             repository_write: Mutex::default(),
+            remote_sync: Mutex::default(),
+            watcher: Mutex::default(),
             preview: Preview::default(),
         })
     }
@@ -43,6 +50,9 @@ impl Context {
         let mut updated = current.clone();
         change(&mut updated)?;
         config::write_settings(&self.data.join("settings.json"), &updated)?;
+        if current.active != updated.active {
+            process::lock(&self.watcher)?.take();
+        }
         *current = updated.clone();
         Ok(updated)
     }
@@ -60,6 +70,9 @@ impl Context {
                     check_editor(Path::new(&editor))?;
                 }
                 settings.editor = editor;
+            }
+            if let Some(auto_fetch) = changes.auto_fetch {
+                settings.auto_fetch = auto_fetch;
             }
             Ok(())
         })
@@ -148,10 +161,12 @@ impl Drop for Job<'_> {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct PreferenceChanges {
     theme: Option<Theme>,
     proxy: Option<Proxy>,
     editor: Option<String>,
+    auto_fetch: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -192,6 +207,9 @@ enum Request {
         url: String,
     },
     PreviewSnapshot,
+    WatchRepository {
+        root: PathBuf,
+    },
     PreviewStop {
         root: PathBuf,
         run_id: u64,
@@ -211,6 +229,7 @@ enum Request {
 enum RepoRequest {
     Profile,
     Status,
+    AutoFetch,
     Fetch,
     Pull,
     Push,
@@ -260,9 +279,16 @@ enum RepoRequest {
         revision: String,
         yaml: String,
     },
+    ContentRevision {
+        path: String,
+    },
     Remove {
         path: String,
         revision: String,
+    },
+    RemoveDirectory {
+        kind: Kind,
+        path: String,
     },
     ImportImage {
         kind: Kind,
@@ -418,6 +444,26 @@ fn execute(ctx: &Context, request: Request, app: &AppHandle) -> Result<Value> {
             Ok(Value::Null)
         }
         Request::PreviewSnapshot => encode(ctx.preview.snapshot()?),
+        Request::WatchRepository { root } => {
+            let settings = process::lock(&ctx.settings)?;
+            if settings.active.as_ref() != Some(&root) || root.canonicalize()? != root {
+                return Err(AppError::input("只能监听当前仓库"));
+            }
+            let mut watcher = process::lock(&ctx.watcher)?;
+            if watcher.is_none() {
+                let app = app.clone();
+                *watcher = Some(watch::start(
+                    &git::Repo {
+                        root: &root,
+                        tools: &ctx.tools,
+                    },
+                    move |change| {
+                        let _ = app.emit("git-change", change);
+                    },
+                )?);
+            }
+            Ok(Value::Null)
+        }
         Request::PreviewStop { root, run_id } => {
             ctx.preview.stop_run(&root, run_id)?;
             Ok(Value::Null)
@@ -439,12 +485,6 @@ fn repository(
     };
     let settings = process::lock(&ctx.settings)?.clone();
     let proxy = &settings.proxy;
-    let current_tip = stored
-        .fetched
-        .as_ref()
-        .filter(|f| f.remote == profile.remote)
-        .and_then(|f| f.tips.get(&profile.branch))
-        .map(String::as_str);
     let sync_step = |stage, detail: &str| {
         send(environment::Progress {
             job: "git".into(),
@@ -457,10 +497,24 @@ fn repository(
     match op {
         RepoRequest::Profile => encode(&profile),
         RepoRequest::Status => encode(repo.status(&profile, stored.fetched.as_ref())?),
+        RepoRequest::AutoFetch => {
+            if !settings.auto_fetch || settings.active.as_deref() != Some(root) {
+                return Err(AppError::input("当前仓库未启用自动 Fetch"));
+            }
+            let _sync = ctx
+                .remote_sync
+                .try_lock()
+                .map_err(|_| AppError::new("busy", "仓库正在同步"))?;
+            drop(ctx.writing()?);
+            let fetched = repo.fetch(&profile, proxy)?;
+            ctx.record(root, |r| r.fetched = Some(fetched))?;
+            Ok(Value::Null)
+        }
         RepoRequest::Fetch
         | RepoRequest::Pull
         | RepoRequest::Push
         | RepoRequest::PushReviewed { .. } => {
+            let _sync = process::lock(&ctx.remote_sync)?;
             let _write = ctx.writing()?;
             sync_step("fetch", "正在获取远端状态");
             let fetched = repo.fetch(&profile, proxy)?;
@@ -520,7 +574,7 @@ fn repository(
         )?),
         RepoRequest::History => encode(
             repo.history(
-                current_tip,
+                repo.remote_tip(&profile).as_deref(),
                 stored
                     .fetched
                     .as_ref()
@@ -551,8 +605,7 @@ fn repository(
         }
         RepoRequest::CreateCategory { kind, name } => {
             let _write = ctx.writing()?;
-            content::category(root, &profile, kind, &name)?;
-            Ok(Value::Null)
+            encode(content::category(root, &profile, kind, &name)?)
         }
         RepoRequest::Metadata { path } => encode(content::metadata(root, &profile, &path)?),
         RepoRequest::SaveMetadata {
@@ -564,9 +617,15 @@ fn repository(
             content::save_metadata(root, &profile, &path, &revision, &yaml)?;
             encode(content::metadata(root, &profile, &path)?)
         }
+        RepoRequest::ContentRevision { path } => encode(content::revision(root, &profile, &path)?),
         RepoRequest::Remove { path, revision } => {
             let _write = ctx.writing()?;
             content::remove(root, &profile, &path, &revision)?;
+            Ok(Value::Null)
+        }
+        RepoRequest::RemoveDirectory { kind, path } => {
+            let _write = ctx.writing()?;
+            content::remove_directory(root, &profile, kind, &path)?;
             Ok(Value::Null)
         }
         RepoRequest::ImportImage { kind, source } => {
@@ -609,9 +668,14 @@ fn repository(
                     std::env::var_os("WINDIR").unwrap_or_else(|| "C:\\Windows".into()),
                 )
                 .join("explorer.exe");
-                process::command(&explorer, root)
-                    .arg(format!("/select,{}", config::display(&target)))
-                    .spawn()?;
+                let mut command = process::command(&explorer, root);
+                let target = config::display(&target);
+                // Explorer parses /select, separately from the quoted path.
+                #[cfg(windows)]
+                command.raw_arg(format!(r#"/select,"{target}""#));
+                #[cfg(not(windows))]
+                command.arg(format!("/select,{target}"));
+                command.spawn()?;
             }
             Ok(Value::Null)
         }
@@ -725,6 +789,9 @@ pub fn run() {
         if matches!(event, RunEvent::Exit) {
             if let Some(state) = app.try_state::<Arc<Context>>() {
                 state.preview.stop();
+                if let Ok(mut watcher) = state.watcher.lock() {
+                    watcher.take();
+                }
             }
         }
     });
@@ -741,6 +808,7 @@ mod tests {
         let editor = data.path().join("editor.exe");
         fs::write(&editor, []).unwrap();
         let context = Context::new(data.path().into(), data.path().join("tools")).unwrap();
+        assert!(!process::lock(&context.settings).unwrap().auto_fetch);
         let save = |payload| {
             let Request::Preferences(changes) = serde_json::from_value(payload).unwrap() else {
                 unreachable!();
@@ -756,17 +824,21 @@ mod tests {
         .unwrap();
         fs::remove_file(&editor).unwrap();
         save(json!({ "action": "preferences", "theme": "dark" })).unwrap();
+        save(json!({ "action": "preferences", "autoFetch": true })).unwrap();
         assert!(save(json!({ "action": "preferences", "editor": "missing.exe" })).is_err());
 
         let stored = config::read_settings(&settings_file).unwrap();
         assert!(matches!(stored.theme, Theme::Dark));
         assert_eq!(stored.editor, editor.to_str().unwrap());
         assert_eq!(stored.proxy.port, 8080);
+        assert!(stored.auto_fetch);
 
         save(json!({ "action": "preferences", "editor": "" })).unwrap();
+        save(json!({ "action": "preferences", "autoFetch": false })).unwrap();
         let stored = config::read_settings(&settings_file).unwrap();
         assert!(stored.editor.is_empty());
         assert!(matches!(stored.theme, Theme::Dark));
         assert_eq!(stored.proxy.port, 8080);
+        assert!(!stored.auto_fetch);
     }
 }

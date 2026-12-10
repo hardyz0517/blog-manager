@@ -31,6 +31,7 @@ pub struct Entry {
 #[serde(rename_all = "camelCase")]
 pub struct Catalog {
     entries: Vec<Entry>,
+    directory: String,
     directories: Vec<String>,
     categories: Vec<String>,
     authors: BTreeMap<String, String>,
@@ -321,6 +322,7 @@ pub fn catalog(
     };
     Ok(Catalog {
         entries,
+        directory: relative(root, &base)?,
         directories,
         categories,
         authors,
@@ -349,12 +351,13 @@ fn subdirectory(root: &Path, profile: &Profile, kind: Kind, category: &str) -> R
     confined(root, &format!("{base}/{category}"))
 }
 
-pub fn category(root: &Path, profile: &Profile, kind: Kind, value: &str) -> Result<()> {
+pub fn category(root: &Path, profile: &Profile, kind: Kind, value: &str) -> Result<String> {
     if value.trim().is_empty() {
         return Err(AppError::input("请输入分类名称"));
     }
-    fs::create_dir_all(subdirectory(root, profile, kind, value)?)?;
-    Ok(())
+    let path = subdirectory(root, profile, kind, value)?;
+    fs::create_dir_all(&path)?;
+    relative(root, &path)
 }
 
 fn yaml_string(value: &str) -> String {
@@ -514,7 +517,7 @@ fn document_path(root: &Path, profile: &Profile, path: &str) -> Result<PathBuf> 
         .into_iter()
         .any(|kind| {
             confined(root, &profile.section(kind).directory)
-                .is_ok_and(|base| file.starts_with(base))
+                .is_ok_and(|base| file != base && file.starts_with(base))
         })
         || !matches!(
             file.extension().and_then(|x| x.to_str()),
@@ -587,10 +590,61 @@ pub fn save_metadata(
 
 pub fn remove(root: &Path, profile: &Profile, name: &str, revision: &str) -> Result<()> {
     let path = document_path(root, profile, name)?;
-    if metadata(root, profile, name)?.revision != revision {
+    if file_revision(&path)? != revision {
         return Err(AppError::new("changed", "文件已在外部修改，请重新检查"));
     }
-    trash::delete(config::display(&path)).map_err(|error| AppError::new("trash", error.to_string()))
+    recycle(&path)
+}
+
+pub fn revision(root: &Path, profile: &Profile, name: &str) -> Result<String> {
+    file_revision(&document_path(root, profile, name)?)
+}
+
+fn file_revision(path: &Path) -> Result<String> {
+    if !path.metadata()?.is_file() {
+        return Err(AppError::input("请选择 Markdown 文件"));
+    }
+    let mut digest = Sha256::new();
+    std::io::copy(&mut File::open(path)?, &mut digest)?;
+    Ok(format!("{:x}", digest.finalize()))
+}
+
+pub fn remove_directory(root: &Path, profile: &Profile, kind: Kind, name: &str) -> Result<()> {
+    let base = confined(root, &profile.section(kind).directory)?.canonicalize()?;
+    let path = confined(root, name)?.canonicalize()?;
+    if !path.is_dir() || path == base || !path.starts_with(&base) {
+        return Err(AppError::input("请选择当前内容目录中的子文件夹"));
+    }
+    for section in [&profile.blog, &profile.docs, &profile.moments] {
+        let section = confined(root, &section.directory)?;
+        if section
+            .canonicalize()
+            .is_ok_and(|base| base.starts_with(&path))
+        {
+            return Err(AppError::input("不能删除包含内容根目录的文件夹"));
+        }
+    }
+    for entry in WalkDir::new(&path).min_depth(1) {
+        let entry = entry.map_err(|error| AppError::new("io", error.to_string()))?;
+        if entry.file_name().eq_ignore_ascii_case(".git") || entry.path_is_symlink() {
+            return Err(AppError::input(
+                "文件夹内含 Git 元数据或链接，无法移至回收站",
+            ));
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            let info = fs::symlink_metadata(entry.path())?;
+            if info.file_attributes() & 0x400 != 0 {
+                return Err(AppError::input("文件夹内含重解析点，无法移至回收站"));
+            }
+        }
+    }
+    recycle(&path)
+}
+
+fn recycle(path: &Path) -> Result<()> {
+    trash::delete(config::display(path)).map_err(|error| AppError::new("trash", error.to_string()))
 }
 
 pub fn import_image(root: &Path, profile: &Profile, kind: Kind, source: &Path) -> Result<Image> {

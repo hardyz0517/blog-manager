@@ -9,6 +9,7 @@ mod environment;
 mod git;
 mod preview;
 mod process;
+mod watch;
 
 fn main() {
     commands::run();

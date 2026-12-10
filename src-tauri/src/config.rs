@@ -12,6 +12,7 @@ pub struct Settings {
     pub theme: Theme,
     pub proxy: Proxy,
     pub editor: String,
+    pub auto_fetch: bool,
     pub repositories: Vec<Repository>,
     pub active: Option<PathBuf>,
 }

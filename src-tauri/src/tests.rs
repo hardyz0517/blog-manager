@@ -426,6 +426,11 @@ fn fetch_pull_divergence_and_push_retry() {
             .unwrap(),
         commit
     );
+    let after_push = serde_json::to_value(repo.status(&profile, Some(&fetched)).unwrap()).unwrap();
+    assert_eq!(after_push["ahead"], 0);
+    assert_eq!(after_push["behind"], 0);
+    assert_eq!(after_push["remoteTip"], commit);
+    assert_eq!(after_push["lastFetch"], fetched.timestamp);
     local_git(
         parent,
         &[
@@ -443,6 +448,14 @@ fn fetch_pull_divergence_and_push_retry() {
     local_git(&mirror, &["add", "--", "other.md"]);
     local_git(&mirror, &["commit", "-m", "remote progress"]);
     local_git(&mirror, &["push", "origin", "main"]);
+    fixture.run(&["fetch", "origin"]);
+    let external_fetch =
+        serde_json::to_value(repo.status(&profile, Some(&fetched)).unwrap()).unwrap();
+    assert_eq!(external_fetch["behind"], 1);
+    assert_eq!(external_fetch["lastFetch"], fetched.timestamp);
+    let tip = repo.remote_tip(&profile).unwrap();
+    let history = serde_json::to_value(repo.history(Some(&tip), true).unwrap()).unwrap();
+    assert_eq!(history["incoming"][0]["hash"], tip);
     let new = repo.fetch(&profile, &direct).unwrap();
     let status = serde_json::to_value(repo.status(&profile, Some(&new)).unwrap()).unwrap();
     assert_eq!(status["behind"], 1);
@@ -495,6 +508,57 @@ fn fetch_pull_divergence_and_push_retry() {
 }
 
 #[test]
+fn watcher_reports_worktree_edits_and_index_writes() {
+    let fixture = Fixture::new();
+    let repo = fixture.repo();
+    let profile = Profile::default();
+    let path = "blog/文章.md";
+    fixture.write(".gitignore", "build/\n");
+    fixture.write("build/ignored.txt", "ignored\n");
+    fixture.write(path, "first\n");
+    fixture.run(&["add", "."]);
+    fixture.run(&["commit", "-m", "baseline"]);
+    fixture.write(path, "other\n");
+    let status = || serde_json::to_value(repo.status(&profile, None).unwrap()).unwrap();
+    let before = status();
+    let (send, receive) = std::sync::mpsc::channel();
+    let _watcher = crate::watch::start(&repo, move |change| {
+        let _ = send.send(serde_json::to_value(change).unwrap());
+    })
+    .unwrap();
+    let expect_event = |matches: &dyn Fn(&serde_json::Value) -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let event = receive
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .unwrap();
+            assert_eq!(event["root"], fixture.root.to_str().unwrap());
+            assert!(!event["paths"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|p| p == "build/ignored.txt"));
+            if matches(&event) {
+                break;
+            }
+        }
+    };
+
+    fixture.write("build/ignored.txt", "rebuild\n");
+    fixture.write(path, "third\n");
+    expect_event(&|event| event["paths"].as_array().unwrap().iter().any(|p| p == path));
+    assert_eq!(before["changes"], status()["changes"]);
+
+    fixture.run(&["add", path]);
+    expect_event(&|event| event["paths"].as_array().unwrap().is_empty());
+    assert_eq!(status()["changes"][0]["index"], "M");
+    let staged = status()["changes"][0]["indexRevision"].clone();
+    fixture.write(path, "fourth\n");
+    fixture.run(&["add", path]);
+    assert_ne!(staged, status()["changes"][0]["indexRevision"]);
+}
+
+#[test]
 fn binary_deleted_and_conflict_diffs() {
     let fixture = Fixture::new();
     let repo = fixture.repo();
@@ -540,6 +604,37 @@ fn binary_deleted_and_conflict_diffs() {
     let status = serde_json::to_value(repo.status(&profile, None).unwrap()).unwrap();
     assert_eq!(status["changes"][0]["conflict"], true);
     assert!(repo.review(&profile).is_err());
+}
+
+#[test]
+fn content_removal_checks_file_revisions_and_protects_directory_boundaries() {
+    let fixture = Fixture::new();
+    let root = &fixture.root;
+    let mut profile = Profile::default();
+    let path = "blog/草稿/异常.md";
+    fixture.write(path, b"---\ntitle: missing closing delimiter\n");
+    assert!(content::metadata(root, &profile, path).is_err());
+    let revision = content::revision(root, &profile, path).unwrap();
+    fixture.write(path, b"external edit\n");
+    assert_eq!(
+        content::remove(root, &profile, path, &revision)
+            .unwrap_err()
+            .code,
+        "changed"
+    );
+    assert!(root.join(path).exists());
+
+    let outside = "outside/keep.md";
+    fixture.write(outside, "keep");
+    assert!(content::revision(root, &profile, outside).is_err());
+    assert!(content::remove_directory(root, &profile, Kind::Blog, "outside").is_err());
+    assert!(content::remove_directory(root, &profile, Kind::Blog, "blog").is_err());
+
+    profile.docs.directory = "blog/草稿/docs".into();
+    fixture.write("blog/草稿/docs/note.md", "keep");
+    assert!(content::remove_directory(root, &profile, Kind::Blog, "blog/草稿").is_err());
+    fixture.write("blog/submodule/.git", "gitdir: ../../elsewhere");
+    assert!(content::remove_directory(root, &profile, Kind::Blog, "blog/submodule").is_err());
 }
 
 #[test]

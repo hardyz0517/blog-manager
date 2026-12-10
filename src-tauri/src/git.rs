@@ -21,6 +21,7 @@ pub struct Change {
     conflict: bool,
     staged: Option<Stats>,
     unstaged: Option<Stats>,
+    index_revision: Option<String>,
     #[serde(skip)]
     index_blob: Option<String>,
 }
@@ -39,6 +40,7 @@ pub struct Status {
     publish_branch: String,
     ahead: Option<u64>,
     behind: Option<u64>,
+    remote_tip: Option<String>,
     last_fetch: Option<String>,
     operation: Option<String>,
     default_commit_message: Option<String>,
@@ -157,36 +159,41 @@ impl Repo<'_> {
             })
     }
 
+    pub fn remote_tip(&self, profile: &Profile) -> Option<String> {
+        self.run(&[
+            "show-ref",
+            "--verify",
+            "--hash",
+            "--",
+            &tracking_ref(profile),
+        ])
+        .ok()
+    }
+
     pub fn status(&self, profile: &Profile, fetched: Option<&FetchRecord>) -> Result<Status> {
         let raw = self.bytes(&[
             "--no-optional-locks",
             "status",
             "--porcelain=v2",
             "-z",
-            "--branch",
             "--untracked-files=all",
         ])?;
         let mut changes = parse_status(&raw);
-        let staged = numstat(&self.bytes(&[
-            "diff",
-            "--cached",
-            "--numstat",
-            "-z",
-            "-M",
-            "--no-ext-diff",
-            "--no-textconv",
-        ])?);
-        let unstaged = numstat(&self.bytes(&[
-            "diff",
-            "--numstat",
-            "-z",
-            "-M",
-            "--no-ext-diff",
-            "--no-textconv",
-        ])?);
-        for change in &mut changes {
-            change.staged = staged.get(&change.path).cloned();
-            change.unstaged = unstaged.get(&change.path).cloned();
+        let diff = ["--numstat", "-z", "-M", "--no-ext-diff", "--no-textconv"];
+        if changes.iter().any(|c| !matches!(c.index, '.' | '?')) {
+            let staged = numstat(
+                &self.bytes(&[&["--no-optional-locks", "diff", "--cached"][..], &diff].concat())?,
+            );
+            for change in &mut changes {
+                change.staged = staged.get(&change.path).cloned();
+            }
+        }
+        if changes.iter().any(|c| !matches!(c.worktree, '.' | '?')) {
+            let unstaged =
+                numstat(&self.bytes(&[&["--no-optional-locks", "diff"][..], &diff].concat())?);
+            for change in &mut changes {
+                change.unstaged = unstaged.get(&change.path).cloned();
+            }
         }
         let local = self.branch_ref().ok();
         let branch = local
@@ -204,8 +211,9 @@ impl Repo<'_> {
             .ok();
         let head = self.head();
         let record = fetched.filter(|record| record.remote == profile.remote);
-        let tip = record.and_then(|record| record.tips.get(&profile.branch));
-        let (ahead, behind) = match (head.as_deref(), tip) {
+        let remote_tip = self.remote_tip(profile);
+        let (ahead, behind) = match (head.as_deref(), remote_tip.as_deref()) {
+            (Some(head), Some(tip)) if head == tip => (Some(0), Some(0)),
             (Some(head), Some(tip)) => {
                 let counts = self.run(&[
                     "rev-list",
@@ -251,6 +259,7 @@ impl Repo<'_> {
             publish_branch: format!("{}/{}", profile.remote, profile.branch),
             ahead,
             behind,
+            remote_tip,
             last_fetch: record.map(|record| record.timestamp.clone()),
             operation,
             default_commit_message,
@@ -357,6 +366,13 @@ impl Repo<'_> {
             ],
             proxy,
         )?;
+        // Git updates the tracking ref when the configured fetch refspec maps it.
+        // Cover custom refspecs, leaving any concurrent update to the ref intact.
+        let reference = tracking_ref(profile);
+        if self.remote_tip(profile).as_deref() != Some(&head) {
+            let previous = fetched.tips.get(&profile.branch).map_or("", String::as_str);
+            let _ = self.run(&["update-ref", &reference, &head, previous]);
+        }
         // Configure tracking only when absent. Preserve any tracking already set.
         if self.run(&["rev-parse", "--verify", "@{upstream}"]).is_err() {
             let _ = self.run(&[
@@ -605,6 +621,7 @@ impl Repo<'_> {
                 ],
             }
         };
+        args.insert(0, "--no-optional-locks");
         args.push(path);
         if let Some(old) = old_path.filter(|old| *old != path) {
             args.push(old);
@@ -759,6 +776,10 @@ impl Repo<'_> {
     }
 }
 
+fn tracking_ref(profile: &Profile) -> String {
+    format!("refs/remotes/{}/{}", profile.remote, profile.branch)
+}
+
 fn parse_name_status(raw: &[u8]) -> Vec<Change> {
     let data = String::from_utf8_lossy(raw);
     let mut records = data.split_terminator('\0');
@@ -831,6 +852,7 @@ fn change(
         conflict,
         staged: None,
         unstaged: None,
+        index_revision: None,
         index_blob: None,
     }
 }
@@ -866,6 +888,11 @@ fn parse_status(raw: &[u8]) -> Vec<Change> {
         if count != 11 && matches!(fields[4], "100644" | "100755") {
             file.index_blob = Some(fields[7].into());
         }
+        file.index_revision = Some(if count == 11 {
+            fields[3..10].join(" ")
+        } else {
+            format!("{}:{}", fields[4], fields[7])
+        });
         changes.push(file);
     }
     changes
