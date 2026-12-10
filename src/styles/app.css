@@ -478,7 +478,7 @@ progress { accent-color: var(--primary); max-width: 100%; }
 .diagnostic-detail pre { padding: 4px 8px; background: var(--secondary); }
 .download-progress { margin-top: var(--space-2); }
 .download-progress progress { display: block; }
-.device-code { display: flex; align-items: center; gap: var(--space-2); padding: var(--space-2) 0; }
+.device-code { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); padding: var(--space-2) 0; }
 .device-code strong { font: 650 16px var(--mono); }
 
 .modal-overlay { position: fixed; inset: 0; z-index: 10; background: var(--overlay); }

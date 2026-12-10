@@ -216,6 +216,14 @@ function GeneralSettings() {
   </section>
 }
 
+const diagnosticChecks = [
+  ['google', 'Google 官网'],
+  ['github', 'GitHub 官网'],
+  ['git', 'Git'],
+  ['gh', 'GitHub CLI'],
+  ['download', '下载器'],
+] as const satisfies ReadonlyArray<readonly [keyof Diagnostics, string]>
+
 function NetworkSettings() {
   const { settings, updatePreferences } = useApp()
   const [proxy, setProxy] = useState<Proxy>(settings.proxy)
@@ -227,7 +235,10 @@ function NetworkSettings() {
   return <section className="settings-group">
     <div className="section-top"><p>代理用于 BlogManager 启动的网络进程。</p>
       <Button disabled={!networkDirty || !!local.pending} onClick={() => void local.run('保存代理设置',
-        () => updatePreferences({ proxy }), '代理设置已保存')}><Save size={15} />保存</Button></div>
+        async () => {
+          await updatePreferences({ proxy })
+          setDiagnosis(undefined)
+        }, '代理设置已保存')}><Save size={15} />保存</Button></div>
     <div className="settings-rows">
       <div className="settings-row"><strong>代理模式</strong><div className="setting-control">
         <Select label="代理模式" value={proxy.mode} options={proxyModes} onChange={mode => {
@@ -239,15 +250,19 @@ function NetworkSettings() {
           <Field label="代理端口"><input type="number" min={1} max={65535} value={proxy.port || ''} onChange={event => setProxy({ ...proxy, port: Math.max(0, Math.min(65535, Number(event.target.value))) })} /></Field>
       </div></div>}
     </div>
-    {proxy.mode === 'socks5' && <p className="muted">SOCKS5 适用于 Git 和工具下载器。gh 和 npm 请使用系统、直连或 HTTP 模式。</p>}
-    <div className="settings-row"><div><strong>GitHub 连通性</strong><small>{networkDirty ? '保存代理设置后可以测试。' : '分别测试 Git、GitHub CLI 和下载器。'}</small></div>
-      <Button disabled={networkDirty || !!local.pending} onClick={() => void local.run('正在测试 GitHub 连通性', async () => {
+    {proxy.mode === 'socks5' && <p className="muted">SOCKS5 适用于官网测试、Git 和工具下载器。gh 和 npm 请使用系统、直连或 HTTP 模式。</p>}
+    <div className="settings-row"><div><strong>网络连通性</strong><small>{networkDirty ? '保存代理设置后可以测试。' : '使用已保存的代理设置测试官网和开发工具。'}</small></div>
+      <Button disabled={networkDirty || !!local.pending} onClick={() => void local.run('正在测试网络连通性', async () => {
+        setDiagnosis(undefined)
         setDiagnosis(await request<Diagnostics>('diagnose'))
-      })}><Network size={16} />测试连接</Button></div>
-    {diagnosis && <div className="diagnosis">{Object.entries(diagnosis).map(([name, result]) => <div key={name}>
-      <strong>{({ git: 'Git', gh: 'GitHub CLI', download: '下载器' })[name as keyof Diagnostics]}</strong>
-      <span className={result.ok ? 'text-success' : 'text-error'}>{result.ok ? '连接成功' : result.detail}</span>
-    </div>)}</div>}
+      })}><Network size={16} />{local.pending === '正在测试网络连通性' ? '测试中…' : '测试连接'}</Button></div>
+    {!networkDirty && diagnosis && <div className="diagnosis" role="status">{diagnosticChecks.map(([name, label]) => {
+      const result = diagnosis[name]
+      return <div key={name}>
+        <strong>{label}</strong>
+        <span className={result.ok ? 'text-success' : 'text-error'}>{result.ok ? '连接成功' : result.detail}</span>
+      </div>
+    })}</div>}
     <Message>{local.error}</Message><Message tone="notice">{local.notice}</Message>
   </section>
 }
@@ -297,12 +312,16 @@ function AccountSettings() {
   const identity = useLoad(repo?.root ?? null, () => repository<Identity>(repo!.root, 'identity'))
   const [logout, confirmLogout] = useState(false)
   const authorizing = local.pending === 'GitHub 设备授权'
-  const authorization = authorizing ? events.progress.auth : undefined
+  const deviceCode = authorizing ? events.progress.auth?.detail : undefined
   const deviceUrl = 'https://github.com/login/device'
+
+  function openDevicePage() {
+    return browser.run('打开授权页', () => request('openUrl', { url: deviceUrl }))
+  }
 
   async function login() {
     events.reset('auth')
-    browser.clear()
+    void openDevicePage()
     const result = await local.run('GitHub 设备授权', () => request<Auth>('login'))
     if (result) auth.replace(result)
     events.reset('auth')
@@ -319,12 +338,12 @@ function AccountSettings() {
             <div className="actions"><Button disabled={!!local.pending} onClick={() => confirmLogout(true)}>清理本机凭据</Button>
               <Button disabled={!!local.pending || auth.loading} onClick={() => void login()}>浏览器授权</Button></div>}
       </div>
-      {authorization && <>
-        <div className="device-code"><span>在 GitHub 设备授权页输入</span><strong>{authorization.detail}</strong>
-          <Button disabled={!!browser.pending} onClick={() => void browser.run('打开授权页', () => request('openUrl', { url: deviceUrl }))}>打开授权页<ArrowUpRight size={14} /></Button></div>
-        {(authorization.stage === 'browserUnavailable' || browser.error) && <Message tone="notice">浏览器启动失败，请手动打开 {deviceUrl}。</Message>}
-      </>}
-      {local.pending && <Pending label={authorizing ? authorization ? '正在等待浏览器授权…' : '正在向 GitHub 获取设备码…' : local.pending} />}
+      {(authorizing || (!auth.data?.account && local.error)) && <div className="device-code">
+        {deviceCode ? <><span>在 GitHub 设备授权页输入</span><strong>{deviceCode}</strong></> : <code>{deviceUrl}</code>}
+        <Button disabled={!!browser.pending} onClick={() => void openDevicePage()}>打开授权页<ArrowUpRight size={14} /></Button>
+      </div>}
+      {browser.error && !auth.data?.account && <Message tone="notice">Windows 无法打开默认浏览器。请在浏览器中手动访问 {deviceUrl}。</Message>}
+      {local.pending && <Pending label={authorizing ? deviceCode ? '正在等待浏览器授权…' : '正在向 GitHub 获取设备码…' : local.pending} />}
       {(auth.error || auth.data?.error) && !auth.loading && !authorizing && <Collapsible.Root className="diagnostic-detail">
         <Collapsible.Trigger className="disclosure-trigger"><ChevronRight size={14} />查看登录诊断</Collapsible.Trigger>
         <Collapsible.Content className="disclosure-content"><pre>{auth.error || auth.data?.error}</pre></Collapsible.Content>

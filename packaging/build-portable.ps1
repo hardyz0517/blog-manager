@@ -1,4 +1,4 @@
-param([switch]$SkipBuild)
+param([switch]$SkipBuild, [string]$OutputDirectory)
 $ErrorActionPreference = 'Stop'
 Set-Location (Split-Path -Parent $PSScriptRoot)
 if (!$SkipBuild) {
@@ -10,7 +10,7 @@ $architecture = switch ($env:PROCESSOR_ARCHITECTURE) {
     'ARM64' { 'arm64' }
     default { throw 'Use an x64 or ARM64 build host.' }
 }
-$release = Join-Path (Get-Location) 'release'
+$release = if ($OutputDirectory) { $OutputDirectory } else { Join-Path (Get-Location) 'release' }
 $version = (Get-Content -Raw -LiteralPath 'package.json' | ConvertFrom-Json).version
 $folder = Join-Path $release "BlogManager-${version}-windows-${architecture}-portable"
 New-Item -ItemType Directory -Path $folder -Force | Out-Null

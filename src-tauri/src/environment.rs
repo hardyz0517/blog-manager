@@ -17,7 +17,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-const DEVICE_AUTH_URL: &str = "https://github.com/login/device";
 const DEVICE_CODE_TIMEOUT: Duration = Duration::from_secs(30);
 const DEVICE_AUTH_TIMEOUT: Duration = Duration::from_secs(900);
 
@@ -216,6 +215,25 @@ fn device_code(line: &str) -> Option<&str> {
     .then_some(code)
 }
 
+fn device_auth_error(line: &str) -> Option<AppError> {
+    let line = line.to_ascii_lowercase();
+    let message = if line.contains("proxy authentication required") || line.contains("proxyconnect")
+    {
+        "GitHub CLI 无法通过当前代理连接 GitHub。请检查代理地址和认证要求。"
+    } else if line.contains("no such host") || line.contains("could not resolve") {
+        "GitHub CLI 无法解析 GitHub 域名。请检查 DNS 和应用的代理设置。"
+    } else if line.contains("x509:") || line.contains("tls handshake") {
+        "GitHub CLI 与 GitHub 的 TLS 连接失败。请检查 HTTPS 代理和系统证书。"
+    } else if line.contains("i/o timeout") || line.contains("deadline exceeded") {
+        "GitHub CLI 的网络请求超时。请检查 github.com 的连通性和应用的代理设置。"
+    } else if line.contains("connectex:") || line.contains("connection refused") {
+        "GitHub CLI 无法建立网络连接。请检查 github.com 的连通性和应用的代理设置。"
+    } else {
+        return None;
+    };
+    Some(AppError::new("network", message))
+}
+
 pub fn login(
     tools: &Path,
     cwd: &Path,
@@ -266,6 +284,7 @@ pub fn login(
     });
     let start = Instant::now();
     let mut code_received = false;
+    let mut network_error = None;
     let status = loop {
         let elapsed = start.elapsed();
         let stop = if cancel.load(Ordering::Relaxed) {
@@ -273,7 +292,7 @@ pub fn login(
         } else if !code_received && elapsed >= DEVICE_CODE_TIMEOUT {
             Some(AppError::new(
                 "network",
-                "30 秒内未收到 GitHub 设备码。请检查机房是否能访问 github.com，以及应用的网络与代理设置。",
+                "30 秒内未收到 GitHub 设备码。请检查 GitHub CLI 能否访问 github.com，以及 BlogManager 的网络与代理设置。",
             ))
         } else if elapsed >= DEVICE_AUTH_TIMEOUT {
             Some(AppError::new(
@@ -286,25 +305,32 @@ pub fn login(
         if let Some(error) = stop {
             let _ = child.kill();
             let _ = child.wait();
-            return Err(error);
+            return Err(if error.code == "cancelled" {
+                error
+            } else {
+                network_error.unwrap_or(error)
+            });
         }
-        if let Ok(line) = rx.recv_timeout(Duration::from_millis(150)) {
-            if !code_received {
-                if let Some(code) = device_code(&line) {
+        match rx.recv_timeout(Duration::from_millis(150)) {
+            Ok(line) => {
+                if let Some(code) = device_code(&line).filter(|_| !code_received) {
                     code_received = true;
-                    let progress = |stage| Progress {
+                    send(Progress {
                         job: "auth".into(),
-                        stage,
+                        stage: "device",
                         received: 0,
                         total: None,
                         detail: code.into(),
-                    };
-                    send(progress("device"));
-                    if open::that_detached(DEVICE_AUTH_URL).is_err() {
-                        send(progress("browserUnavailable"));
-                    }
+                    });
+                } else if let Some(error) = device_auth_error(&line) {
+                    network_error = Some(error);
                 }
+                continue;
             }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                std::thread::sleep(Duration::from_millis(150))
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
         }
         if let Some(status) = child.try_wait()? {
             break status;
@@ -318,6 +344,9 @@ pub fn login(
         ));
     }
     if !status.success() {
+        if let Some(error) = network_error {
+            return Err(error);
+        }
         return Err(AppError::new(
             "auth",
             if code_received {
@@ -419,19 +448,13 @@ fn official_url(url: &url::Url) -> bool {
         )
     ) && url.scheme() == "https"
 }
-fn client(proxy: &Proxy) -> Result<Client> {
+fn client(proxy: &Proxy, timeout: Duration, redirect: Policy) -> Result<Client> {
     let builder = Client::builder()
         .no_proxy()
         .user_agent("BlogManager/1.0")
         .connect_timeout(Duration::from_secs(10))
-        .timeout(Duration::from_secs(300))
-        .redirect(Policy::custom(|attempt| {
-            if attempt.previous().len() < 8 && official_url(attempt.url()) {
-                attempt.follow()
-            } else {
-                attempt.error("unexpected download redirect")
-            }
-        }));
+        .timeout(timeout)
+        .redirect(redirect);
     let builder = if let Some(endpoint) = process::proxy_url(proxy, "download")? {
         builder.proxy(reqwest::Proxy::all(&endpoint).map_err(network_error)?)
     } else {
@@ -595,7 +618,17 @@ pub fn install(
         }
     };
     progress("resolve", 0, None, "正在查询官方发行包");
-    let client = client(proxy)?;
+    let client = client(
+        proxy,
+        Duration::from_secs(300),
+        Policy::custom(|attempt| {
+            if attempt.previous().len() < 8 && official_url(attempt.url()) {
+                attempt.follow()
+            } else {
+                attempt.error("unexpected download redirect")
+            }
+        }),
+    )?;
     let (source, checksum) = archive(&client, name, requirement)?;
     let url = url::Url::parse(&source).map_err(|_| AppError::input("发行包地址无效"))?;
     if !official_url(&url) {
@@ -706,8 +739,21 @@ pub fn diagnostics(tools: &Path, cwd: &Path, proxy: &Proxy) -> serde_json::Value
         Ok(()) => json!({"ok": true}),
         Err(error) => json!({"ok": false, "detail": error.message}),
     };
-    let (git, gh, download) = std::thread::scope(|scope| {
-        let a = scope.spawn(|| {
+    // Check the response from the requested host without following its redirects.
+    let http = client(proxy, Duration::from_secs(12), Policy::none());
+    let probe = |url| match &http {
+        Ok(client) => report(
+            client
+                .get(url)
+                .send()
+                .and_then(|response| response.error_for_status())
+                .map(|_| ())
+                .map_err(network_error),
+        ),
+        Err(error) => json!({ "ok": false, "detail": error.message }),
+    };
+    std::thread::scope(|scope| {
+        let git = scope.spawn(|| {
             process::git(
                 tools,
                 cwd,
@@ -716,7 +762,7 @@ pub fn diagnostics(tools: &Path, cwd: &Path, proxy: &Proxy) -> serde_json::Value
             )
             .map(|_| ())
         });
-        let b = scope.spawn(|| {
+        let gh = scope.spawn(|| {
             gh(
                 tools,
                 cwd,
@@ -725,19 +771,17 @@ pub fn diagnostics(tools: &Path, cwd: &Path, proxy: &Proxy) -> serde_json::Value
             )
             .map(|_| ())
         });
-        let c = scope.spawn(|| {
-            client(proxy).and_then(|client| {
-                client
-                    .get("https://api.github.com/")
-                    .send()
-                    .and_then(|r| r.error_for_status())
-                    .map(|_| ())
-                    .map_err(network_error)
-            })
-        });
-        (a.join().unwrap(), b.join().unwrap(), c.join().unwrap())
-    });
-    json!({ "git": report(git), "gh": report(gh), "download": report(download) })
+        let download = scope.spawn(|| probe("https://api.github.com/"));
+        let google = scope.spawn(|| probe("https://www.google.com/"));
+        let github = scope.spawn(|| probe("https://github.com/"));
+        json!({
+            "git": report(git.join().unwrap()),
+            "gh": report(gh.join().unwrap()),
+            "download": download.join().unwrap(),
+            "google": google.join().unwrap(),
+            "github": github.join().unwrap(),
+        })
+    })
 }
 
 pub fn github_slug(remote: &str) -> Option<String> {
@@ -758,7 +802,7 @@ pub fn github_slug(remote: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::device_code;
+    use super::{device_auth_error, device_code};
 
     #[test]
     fn reads_the_device_code_from_gh_without_forwarding_other_output() {
@@ -775,5 +819,17 @@ mod tests {
             device_code("! First copy your one-time code: ABCD-1234 extra"),
             None
         );
+    }
+
+    #[test]
+    fn summarizes_login_errors_without_exposing_cli_output() {
+        let error = device_auth_error(
+            "Post \"https://example.invalid/?value=private\": proxyconnect tcp: connection refused",
+        )
+        .unwrap();
+        assert_eq!(error.code, "network");
+        assert!(error.message.contains("代理"));
+        assert!(!error.message.contains("private"));
+        assert!(device_auth_error("Authentication complete.").is_none());
     }
 }
