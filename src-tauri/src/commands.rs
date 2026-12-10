@@ -1,6 +1,6 @@
 use crate::{
     config::{self, Kind, Profile, Proxy, Repository, Settings, Theme},
-    content, environment, git,
+    content, deployment, environment, git,
     preview::{self, Preview},
     process::{self, AppError, Result},
 };
@@ -106,6 +106,7 @@ impl Context {
                     name,
                     fetched: None,
                     published: None,
+                    published_at: None,
                     categories: BTreeMap::new(),
                 });
             }
@@ -477,7 +478,14 @@ fn repository(
                         None
                     };
                     let hash = repo.push(&profile, proxy, &fetched, reviewed)?;
-                    ctx.record(root, |r| r.published = Some(hash.clone()))?;
+                    ctx.record(root, |r| {
+                        if fetched.tips.get(&profile.branch) != Some(&hash) {
+                            r.published_at = Some(chrono::Utc::now());
+                        } else if r.published.as_ref() != Some(&hash) {
+                            r.published_at = None;
+                        }
+                        r.published = Some(hash.clone());
+                    })?;
                     return Ok(json!({"sha": hash}));
                 }
                 _ => {}
@@ -611,23 +619,14 @@ fn repository(
             let remote = repo
                 .remote_url(&profile.remote)
                 .ok_or_else(|| AppError::input("没有配置 GitHub 发布远端"))?;
-            let sha = sha
-                .as_deref()
-                .or(stored.published.as_deref())
-                .or(current_tip);
-            if let Some(sha) = sha {
-                encode(environment::deployment(
-                    &ctx.tools,
-                    root,
-                    proxy,
-                    &remote,
-                    &profile.branch,
-                    &profile.workflow,
-                    sha,
-                )?)
-            } else {
-                Ok(Value::Null)
-            }
+            encode(deployment::query(
+                &repo,
+                proxy,
+                &remote,
+                &profile,
+                &stored,
+                sha.as_deref(),
+            )?)
         }
         RepoRequest::PreviewInfo | RepoRequest::PreviewStart | RepoRequest::PreviewInstall => {
             if settings.active.as_deref() != Some(root) {

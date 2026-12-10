@@ -3,7 +3,7 @@ import { errorText, onProgress, type Progress } from '../services/api'
 
 type Result<T> = { data?: T; error?: string; loading: boolean }
 
-export function useLoad<T>(key: string | null, load: () => Promise<T>, refresh = 0) {
+export function useLoad<T>(key: string | null, load: () => Promise<T>, refresh: number | string = 0) {
   const [result, setResult] = useState<Result<T> & { key: string | null }>({ key: null, loading: false })
   const [revision, setRevision] = useState(0)
   const inFlight = useRef<{ key: string } | null>(null)

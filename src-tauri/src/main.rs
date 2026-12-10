@@ -4,6 +4,7 @@ mod commands;
 mod commit_message;
 mod config;
 mod content;
+mod deployment;
 mod environment;
 mod git;
 mod preview;

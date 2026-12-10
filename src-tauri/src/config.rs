@@ -53,6 +53,8 @@ pub struct Repository {
     #[serde(default)]
     pub published: Option<String>,
     #[serde(default)]
+    pub published_at: Option<chrono::DateTime<chrono::Utc>>,
+    #[serde(default)]
     pub categories: BTreeMap<String, String>,
 }
 

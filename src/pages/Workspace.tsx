@@ -1,19 +1,18 @@
-import { ArrowDownToLine, ArrowRight, ArrowUpRight, BookOpen, FileText, FolderGit2, Plus, RefreshCw, StickyNote } from 'lucide-react'
+import { ArrowDownToLine, ArrowRight, BookOpen, FileText, FolderGit2, Plus, RefreshCw, StickyNote } from 'lucide-react'
 import { useApp } from '../app/context'
-import { Button, Empty, IconButton, Message, Pending, Skeleton } from '../components/ui'
+import { Button, Empty, IconButton, Message, Skeleton } from '../components/ui'
 import { ScrollArea } from '../components/ui/ScrollArea'
 import { SyncSummary } from '../components/shared/Status'
+import { DeploymentCard } from '../features/deployment/DeploymentCard'
 import { PreviewPanel } from '../features/preview/PreviewControls'
-import { useEffect, useRef } from 'react'
 import { useLoad } from '../hooks/useAsync'
-import { githubUrl, kindLabel, kinds, repository, request, when, type Catalog, type Deployment, type Kind, type Entry } from '../services/api'
+import { githubUrl, kindLabel, kinds, repository, when, type Catalog, type Kind, type Entry } from '../services/api'
 
 const kindItems = {
   blog: { icon: FileText, name: '写文章', description: 'Blog · MDX' },
   docs: { icon: BookOpen, name: '记笔记', description: 'Docs · Markdown' },
   moments: { icon: StickyNote, name: '发动态', description: 'Moments · Markdown' },
 }
-const deployLabels = { waiting: '等待构建', running: '构建 / 部署中', success: '已部署', failed: '部署失败' }
 
 export function Workspace() {
   const { repo, status, profile, go, create, showPreview, action, events, reload, revision } = useApp()
@@ -22,27 +21,12 @@ export function Workspace() {
     return results.flat().sort((a, b) => b.updated - a.updated).slice(0, 5)
   }, revision)
   const github = githubUrl(status?.remoteUrl)
-  const deployment = useLoad(repo && github ? `${repo.root}:${repo.published ?? status?.lastFetch ?? ''}` : null,
-    () => repository<Deployment | null>(repo!.root, 'deployment'))
-  const firstPoll = useRef(Date.now())
-  useEffect(() => { firstPoll.current = Date.now() }, [repo?.root, repo?.published, status?.lastFetch])
-  const activeDeployment = deployment.data?.state === 'waiting' || deployment.data?.state === 'running'
-  const refreshDeployment = deployment.reload
-  useEffect(() => {
-    if (!activeDeployment) return
-    const id = window.setInterval(() => {
-      if (Date.now() - firstPoll.current < 180_000) refreshDeployment()
-    }, 15_000)
-    return () => window.clearInterval(id)
-  }, [activeDeployment, repo?.root, refreshDeployment])
 
   async function sync(pull: boolean) {
     events.reset('git')
     await action.run(pull ? '拉取' : '获取远端状态', () => repository(repo!.root, pull ? 'pull' : 'fetch'), pull ? '已完成快进拉取' : '已更新远端状态')
     reload()
   }
-
-  function open(url: string) { void action.run('打开浏览器', () => request('openUrl', { url })) }
 
   if (!repo) return <div className="page workspace">
     <ScrollArea label="工作台"><div className="workspace-grid"><section className="start-panel">
@@ -56,8 +40,6 @@ export function Workspace() {
   const isBusy = !!action.pending
   const conflict = status?.changes.some(change => change.conflict)
   const items: (Entry & { kind: Kind })[] = catalog.data ?? []
-  const deploymentInfo = deployment.data
-  const workflowUrl = deploymentInfo?.url
 
   return <div className="page workspace">
     <ScrollArea label="工作台">
@@ -100,19 +82,7 @@ export function Workspace() {
           </section>
           <div className="workspace-side">
             <PreviewPanel showDetails={showPreview} />
-            <section className="workspace-card deployment-card">
-              <div className="section-top"><h2>网站部署</h2>{github && <IconButton label="刷新部署状态" onClick={deployment.reload}><RefreshCw size={15} /></IconButton>}</div>
-              {deployment.loading && !deploymentInfo ? <Pending label="正在检查部署状态…" /> : deployment.error ? <Message>{deployment.error}</Message> : deploymentInfo
-                ? <div className="deployment-details">
-                  <strong className={deploymentInfo.state === 'failed' ? 'text-error' : deploymentInfo.state === 'success' ? 'text-success' : undefined}>{deployLabels[deploymentInfo.state]}</strong>
-                  <code className="muted" title={deploymentInfo.sha}>{deploymentInfo.sha.slice(0, 8)}</code>
-                  {deploymentInfo.detail && <p className="muted">{deploymentInfo.detail}</p>}
-                </div>
-                : <p className="muted">{github ? '发布后显示对应提交的部署状态。' : '请配置 GitHub 发布远端。'}</p>}
-              {!deployment.error && workflowUrl && <div className="workspace-card-footer">
-                <Button variant="plain" onClick={() => open(workflowUrl)}>工作流详情<ArrowUpRight size={14} /></Button>
-              </div>}
-            </section>
+            <DeploymentCard github={github} />
           </div>
         </div>
       </div>

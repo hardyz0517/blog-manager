@@ -38,14 +38,6 @@ pub struct Progress {
     pub total: Option<u64>,
     pub detail: String,
 }
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Deployment {
-    pub state: String,
-    pub sha: String,
-    pub url: Option<String>,
-    pub detail: Option<String>,
-}
 
 pub fn detect(tools: &Path, cwd: &Path) -> Vec<Tool> {
     ["git", "gh", "node", "npm", "WebView2"]
@@ -723,96 +715,4 @@ pub fn github_slug(remote: &str) -> Option<String> {
                     .all(|c| c.is_ascii_alphanumeric() || "_.-".contains(c))
         }))
     .then(|| repo.to_owned())
-}
-
-pub fn deployment(
-    tools: &Path,
-    cwd: &Path,
-    proxy: &Proxy,
-    remote: &str,
-    branch: &str,
-    workflow: &str,
-    sha: &str,
-) -> Result<Deployment> {
-    crate::git::check_hash(sha)?;
-    let repo =
-        github_slug(remote).ok_or_else(|| AppError::input("当前发布远端不是 GitHub 仓库"))?;
-    let result = gh(
-        tools,
-        cwd,
-        proxy,
-        &[
-            "run",
-            "list",
-            "--repo",
-            &repo,
-            "--workflow",
-            workflow,
-            "--branch",
-            branch,
-            "--commit",
-            sha,
-            "--limit",
-            "10",
-            "--json",
-            "headSha,status,conclusion,url,databaseId,createdAt",
-        ],
-    )?;
-    let runs: Vec<serde_json::Value> = serde_json::from_slice(&result.stdout)?;
-    let Some(run) = runs.iter().find(|r| r["headSha"].as_str() == Some(sha)) else {
-        return Ok(Deployment {
-            sha: sha.into(),
-            state: "waiting".into(),
-            url: None,
-            detail: Some("暂未发现关联的工作流运行".into()),
-        });
-    };
-    let status = run["status"].as_str().unwrap_or("");
-    let conclusion = run["conclusion"].as_str().unwrap_or("");
-    let state = match (status, conclusion) {
-        ("completed", "success") => "success",
-        ("completed", _) => "failed",
-        ("in_progress", _) => "running",
-        _ => "waiting",
-    };
-    let detail = if state == "failed" {
-        let failed = run["databaseId"].as_u64().and_then(|id| {
-            let data = gh(
-                tools,
-                cwd,
-                proxy,
-                &[
-                    "run",
-                    "view",
-                    &id.to_string(),
-                    "--repo",
-                    &repo,
-                    "--json",
-                    "jobs",
-                ],
-            )
-            .ok()?;
-            let data: serde_json::Value = serde_json::from_slice(&data.stdout).ok()?;
-            let jobs: Vec<_> = data["jobs"]
-                .as_array()?
-                .iter()
-                .filter(|job| job["conclusion"] == "failure")
-                .filter_map(|job| job["name"].as_str())
-                .map(process::redact)
-                .collect();
-            (!jobs.is_empty()).then(|| format!("失败任务：{}", jobs.join("、")))
-        });
-        failed.or_else(|| Some(format!("工作流结果：{conclusion}")))
-    } else {
-        None
-    };
-    Ok(Deployment {
-        sha: sha.into(),
-        state: state.into(),
-        detail,
-        url: run["url"]
-            .as_str()
-            .filter(|v| v.starts_with("https://github.com/"))
-            .map(str::to_owned),
-    })
 }

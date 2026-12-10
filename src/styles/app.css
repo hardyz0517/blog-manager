@@ -276,7 +276,21 @@ progress { accent-color: var(--primary); max-width: 100%; }
 .recent-row strong, .content-open strong { color: var(--fg); }
 .recent-row time, .content-row time { flex: none; font-size: var(--text-xs); }
 .deployment-card, .preview-panel { display: flex; flex-direction: column; gap: var(--space-1); overflow-wrap: anywhere; }
-.deployment-details { display: grid; justify-items: start; gap: 2px; }
+.deployment-card { gap: 2px; }
+.deployment-card > .section-top,
+.deployment-card > .section-top .icon-button { min-height: 30px; }
+.deployment-details {
+  display: grid; grid-template-columns: minmax(0, 1fr); grid-template-rows: repeat(3, 17px); line-height: 17px;
+}
+.deployment-details > .muted, .deployment-state > .muted { font-size: var(--text-sm); }
+.deployment-state, .deployment-commit { display: flex; align-items: center; min-width: 0; gap: 4px; }
+.deployment-state { justify-content: space-between; }
+.deployment-state strong { display: inline-flex; flex: none; align-items: center; gap: 4px; white-space: nowrap; }
+.deployment-state > span { text-align: end; }
+.deployment-commit > :is(code, .muted) { flex: none; }
+.deployment-card > .workspace-card-footer { min-height: 28px; }
+.deployment-card .workspace-card-footer .button { min-height: 28px; padding-block: 2px; }
+.tooltip.deployment-message-tooltip { white-space: pre-wrap; overflow-wrap: anywhere; }
 .workspace-card-footer { align-self: flex-start; margin-top: auto; margin-inline-start: -8px; }
 .preview-panel .section-top > .preview-status { font-size: var(--text-sm); white-space: nowrap; }
 .preview-panel-info:empty { display: none; }

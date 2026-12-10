@@ -8,7 +8,7 @@ export const kindLabel: Record<Kind, string> = { blog: '博客文章', docs: '�
 export type Theme = 'light' | 'dark' | 'system'
 export type Proxy = { mode: 'system' | 'direct' | 'http' | 'socks5'; host: string; port: number }
 export type FetchRecord = { timestamp: string; remote: string; tips: Record<string, string> }
-export type Repository = { root: string; name: string; fetched: FetchRecord | null; published: string | null; categories: Record<string, string> }
+export type Repository = { root: string; name: string; fetched: FetchRecord | null; published: string | null; publishedAt: string | null; categories: Record<string, string> }
 export type Settings = { theme: Theme; proxy: Proxy; editor: string; repositories: Repository[]; active: string | null }
 export type PreferenceChanges = Partial<Pick<Settings, 'theme' | 'editor' | 'proxy'>>
 export type Profile = { blog: Section; docs: Section; moments: Section; branch: string; remote: string; website: string; workflow: string; previewScript: string }
@@ -41,7 +41,11 @@ export type Tool = { name: string; path: string | null; version: string | null; 
 export type Progress = { job: string; stage: string; received: number; total: number | null; detail: string }
 export type Auth = { account: string | null; error: string | null }
 export type Diagnostics = Record<'git' | 'gh' | 'download', { ok: boolean; detail?: string }>
-export type Deployment = { sha: string; state: 'waiting' | 'running' | 'success' | 'failed'; url: string | null; detail: string | null }
+export type Deployment = {
+  sha: string; state: 'waiting' | 'running' | 'success' | 'failed' | 'unknown'
+  url: string; message: string | null; detail: string | null; conclusion: string | null
+  createdAt: string | null; startedAt: string | null; completedAt: string | null; pushedAt: string | null
+}
 export type PreviewInfo = { script: string; requirement: string; nodeVersion: string | null; missing: string | null; dependenciesInstalled: boolean; dependenciesCurrent: boolean; installCommand: string; previewCommand: string }
 export type PreviewSnapshot = {
   root: string | null; runId: number; operation: 'serve' | 'install' | null
