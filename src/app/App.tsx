@@ -209,7 +209,7 @@ export function App() {
       <span><i className={status.error ? 'signal signal--error' : 'signal'} />{status.error ? 'Git 状态异常' : status.data ? '本地仓库就绪' : repo ? '等待 Git 状态' : '未绑定仓库'}</span>
       {settings && <span className="status-proxy">{({ system: '系统代理', direct: '直连', http: 'HTTP 代理', socks5: 'SOCKS5 代理' })[settings.proxy.mode]}</span>}
       <span className={repo && !action.pending ? 'sr-only' : 'status-end'} aria-live="polite">
-        {action.pending ? (events.progress.git && ['拉取', '获取', '推送'].some(s => action.pending?.includes(s)) ? events.progress.git.detail : action.pending + '…') : repo ? '' : 'BlogManager'}
+        {action.pending ? (events.progress.git && ['拉取', '获取', '合并', '推送'].some(s => action.pending?.includes(s)) ? events.progress.git.detail : action.pending + '…') : repo ? '' : 'BlogManager'}
       </span>
       {repo && !action.pending && <button type="button" className="status-end status-repository"
         aria-label={`${repositoryLabel}，${repositoryToggleLabel}`} title={showRepositoryPath ? repositoryLabel : repositoryToggleLabel}

@@ -9,7 +9,9 @@ export async function submitCommit(root: string, status: Status, stagedFiles: Ch
   }
   if (publish) {
     const remote = await repository<Status>(root, 'fetch')
-    if (remote.behind) throw new Error('远端有待拉取的提交，请先在工作台拉取。')
+    if (remote.behind) throw new Error(remote.relation === 'diverged'
+      ? '本地与远端已分叉，请先在工作台合并分叉。'
+      : '远端有待拉取的提交，请先在工作台拉取。')
   }
   const sha = await repository<string>(root, 'commit', { review: snapshot.review, message })
   onCommitted()

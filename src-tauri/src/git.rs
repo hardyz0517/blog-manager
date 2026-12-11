@@ -5,20 +5,107 @@ use crate::{
 };
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     fs,
     path::{Path, PathBuf},
 };
 
+mod conflict;
+pub use conflict::Resolution;
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize)]
+pub(crate) enum FileState {
+    #[serde(rename = ".")]
+    Clean,
+    #[serde(rename = "A")]
+    Added,
+    #[serde(rename = "M")]
+    Modified,
+    #[serde(rename = "D")]
+    Deleted,
+    #[serde(rename = "R")]
+    Renamed,
+    #[serde(rename = "C")]
+    Copied,
+    #[serde(rename = "T")]
+    TypeChanged,
+    #[serde(rename = "?")]
+    Untracked,
+    #[serde(rename = "!")]
+    Ignored,
+    #[serde(rename = "unknown")]
+    Unknown,
+}
+
+impl FileState {
+    fn from_code(code: u8) -> Self {
+        match code {
+            b'.' => Self::Clean,
+            b'A' => Self::Added,
+            b'M' => Self::Modified,
+            b'D' => Self::Deleted,
+            b'R' => Self::Renamed,
+            b'C' => Self::Copied,
+            b'T' => Self::TypeChanged,
+            b'?' => Self::Untracked,
+            b'!' => Self::Ignored,
+            _ => Self::Unknown,
+        }
+    }
+
+    fn tracked_change(self) -> bool {
+        !matches!(self, Self::Clean | Self::Untracked | Self::Ignored)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize)]
+pub enum ConflictKind {
+    DD,
+    AU,
+    UD,
+    UA,
+    DU,
+    AA,
+    UU,
+    #[serde(rename = "unknown")]
+    Unknown,
+}
+
+impl ConflictKind {
+    fn from_xy(xy: &str) -> Self {
+        match xy {
+            "DD" => Self::DD,
+            "AU" => Self::AU,
+            "UD" => Self::UD,
+            "UA" => Self::UA,
+            "DU" => Self::DU,
+            "AA" => Self::AA,
+            "UU" => Self::UU,
+            _ => Self::Unknown,
+        }
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Submodule {
+    commit_changed: bool,
+    modified: bool,
+    untracked: bool,
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Change {
     pub(crate) path: String,
     pub(crate) old_path: Option<String>,
-    pub(crate) index: char,
-    worktree: char,
-    conflict: bool,
+    pub(crate) index: FileState,
+    worktree: FileState,
+    conflict: Option<ConflictKind>,
+    submodule: Option<Submodule>,
+    symlink: bool,
     staged: Option<Stats>,
     unstaged: Option<Stats>,
     index_revision: Option<String>,
@@ -42,9 +129,42 @@ pub struct Status {
     behind: Option<u64>,
     remote_tip: Option<String>,
     last_fetch: Option<String>,
-    operation: Option<String>,
+    operation: Operation,
+    merge: Option<MergeState>,
+    relation: RemoteRelation,
+    fetch_unavailable: bool,
     default_commit_message: Option<String>,
     changes: Vec<Change>,
+}
+#[derive(Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+enum Operation {
+    Normal,
+    Merge,
+    Rebase,
+    CherryPick,
+    Revert,
+    Am,
+    Sequencer,
+    Bisect,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum RemoteRelation {
+    Unknown,
+    Synced,
+    Ahead,
+    Behind,
+    Diverged,
+    NoUpstream,
+    Unavailable,
+}
+
+#[derive(Serialize)]
+struct MergeState {
+    version: String,
+    message: String,
 }
 #[derive(Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -105,35 +225,58 @@ impl Repo<'_> {
     fn head(&self) -> Option<String> {
         self.run(&["rev-parse", "--verify", "HEAD"]).ok()
     }
+    fn ahead_behind(&self, head: &str, tip: &str) -> Result<(u64, u64)> {
+        let counts = self.run(&[
+            "rev-list",
+            "--left-right",
+            "--count",
+            &format!("{head}...{tip}"),
+        ])?;
+        counts
+            .split_once('\t')
+            .and_then(|(ahead, behind)| Some((ahead.parse().ok()?, behind.parse().ok()?)))
+            .ok_or_else(|| AppError::new("git", "无法读取本地与远端的提交差异"))
+    }
     fn branch_ref(&self) -> Result<String> {
         self.run(&["symbolic-ref", "-q", "HEAD"])
     }
-    fn operation(&self) -> Result<Option<String>> {
-        let markers = [
-            ("MERGE_HEAD", "合并"),
-            ("rebase-merge", "变基"),
-            ("rebase-apply", "变基 / am"),
-            ("CHERRY_PICK_HEAD", "Cherry-pick"),
-            ("REVERT_HEAD", "Revert"),
-            ("sequencer", "Git 序列操作"),
-            ("BISECT_START", "Bisect"),
-        ];
+    fn git_paths<const N: usize>(&self, names: [&str; N]) -> Result<[PathBuf; N]> {
         let mut args = vec!["rev-parse", "--path-format=absolute"];
-        for (name, _) in markers {
+        for name in names {
             args.extend(["--git-path", name]);
         }
-        let paths = self.run(&args)?;
-        Ok(paths
+        self.run(&args)?
             .lines()
-            .zip(markers)
-            .find(|(path, _)| Path::new(path).exists())
-            .map(|(_, (_, label))| label.into()))
+            .map(PathBuf::from)
+            .collect::<Vec<_>>()
+            .try_into()
+            .map_err(|_| AppError::new("git", "无法定位 Git 操作元数据"))
     }
-    fn ready(&self) -> Result<()> {
-        if let Some(op) = self.operation()? {
+
+    fn operation(&self) -> Result<Operation> {
+        // A rebase using --rebase-merges can itself leave MERGE_HEAD.
+        let markers = [
+            ("rebase-merge", Operation::Rebase),
+            ("rebase-apply/applying", Operation::Am),
+            ("rebase-apply", Operation::Rebase),
+            ("CHERRY_PICK_HEAD", Operation::CherryPick),
+            ("REVERT_HEAD", Operation::Revert),
+            ("MERGE_HEAD", Operation::Merge),
+            ("sequencer", Operation::Sequencer),
+            ("BISECT_START", Operation::Bisect),
+        ];
+        Ok(self
+            .git_paths(markers.map(|(name, _)| name))?
+            .into_iter()
+            .zip(markers)
+            .find(|(path, _)| path.exists())
+            .map_or(Operation::Normal, |(_, (_, operation))| operation))
+    }
+    pub fn ready(&self) -> Result<()> {
+        if self.operation()? != Operation::Normal {
             return Err(AppError::new(
                 "gitOperation",
-                format!("仓库正在进行{op}，请先在 Git 中处理"),
+                "仓库有 Git 操作正在进行，请先处理当前操作。",
             ));
         }
         if !self.bytes(&["ls-files", "--unmerged", "-z"])?.is_empty() {
@@ -143,6 +286,10 @@ impl Repo<'_> {
             ));
         }
         Ok(())
+    }
+
+    fn normal_merge_options(profile: &Profile) -> String {
+        format!("branch.{}.mergeOptions=", profile.branch)
     }
     pub fn remote_url(&self, remote: &str) -> Option<String> {
         self.run(&["remote", "get-url", "--", remote])
@@ -177,22 +324,35 @@ impl Repo<'_> {
             "--porcelain=v2",
             "-z",
             "--untracked-files=all",
+            "--ignore-submodules=none",
         ])?;
-        let mut changes = parse_status(&raw);
-        let diff = ["--numstat", "-z", "-M", "--no-ext-diff", "--no-textconv"];
-        if changes.iter().any(|c| !matches!(c.index, '.' | '?')) {
+        let mut changes = parse_status(&raw)?;
+        changes.retain(|file| file.worktree != FileState::Ignored);
+        let diff = [
+            "--numstat",
+            "-z",
+            "-C",
+            "--diff-filter=u",
+            "--no-ext-diff",
+            "--no-textconv",
+        ];
+        if changes.iter().any(|c| c.index.tracked_change()) {
             let staged = numstat(
                 &self.bytes(&[&["--no-optional-locks", "diff", "--cached"][..], &diff].concat())?,
             );
             for change in &mut changes {
-                change.staged = staged.get(&change.path).cloned();
+                if change.index.tracked_change() {
+                    change.staged = staged.get(&change.path).cloned();
+                }
             }
         }
-        if changes.iter().any(|c| !matches!(c.worktree, '.' | '?')) {
+        if changes.iter().any(|c| c.worktree.tracked_change()) {
             let unstaged =
                 numstat(&self.bytes(&[&["--no-optional-locks", "diff"][..], &diff].concat())?);
             for change in &mut changes {
-                change.unstaged = unstaged.get(&change.path).cloned();
+                if change.worktree.tracked_change() {
+                    change.unstaged = unstaged.get(&change.path).cloned();
+                }
             }
         }
         let local = self.branch_ref().ok();
@@ -215,16 +375,8 @@ impl Repo<'_> {
         let (ahead, behind) = match (head.as_deref(), remote_tip.as_deref()) {
             (Some(head), Some(tip)) if head == tip => (Some(0), Some(0)),
             (Some(head), Some(tip)) => {
-                let counts = self.run(&[
-                    "rev-list",
-                    "--left-right",
-                    "--count",
-                    &format!("{head}...{tip}"),
-                ])?;
-                let mut fields = counts
-                    .split_whitespace()
-                    .map(|value| value.parse::<u64>().ok());
-                (fields.next().flatten(), fields.next().flatten())
+                let (ahead, behind) = self.ahead_behind(head, tip)?;
+                (Some(ahead), Some(behind))
             }
             (Some(_), None) if record.is_some() => (
                 Some(
@@ -238,33 +390,63 @@ impl Repo<'_> {
                 Some(0),
                 self.run(&["rev-list", "--count", tip])?.parse().ok(),
             ),
-            (None, None) if record.is_some() => (Some(0), Some(0)),
             _ => (None, None),
         };
         let operation = self.operation()?;
-        let default_commit_message = if operation.is_none() && !changes.iter().any(|c| c.conflict) {
-            commit_message::suggest(
-                profile,
-                changes.iter().filter(|c| !matches!(c.index, '.' | '?')),
-                |file| self.markdown_blob(file.index_blob.as_deref()?),
-            )
+        let merge = if operation == Operation::Merge {
+            let (version, _, message) = self.merge_metadata()?;
+            Some(MergeState { version, message })
         } else {
             None
+        };
+        let default_commit_message =
+            if operation == Operation::Normal && !changes.iter().any(|c| c.conflict.is_some()) {
+                commit_message::suggest(
+                    profile,
+                    changes.iter().filter(|c| c.index.tracked_change()),
+                    |file| self.markdown_blob(file.index_blob.as_deref()?),
+                )
+            } else {
+                None
+            };
+        let remote_url = self.remote_url(&profile.remote);
+        let relation = match (remote_url.is_some(), remote_tip.is_some(), ahead, behind) {
+            (false, _, _, _) => RemoteRelation::Unavailable,
+            (_, false, _, _) if record.is_some() => RemoteRelation::NoUpstream,
+            (_, true, Some(0), Some(0)) => RemoteRelation::Synced,
+            (_, true, Some(_), Some(0)) => RemoteRelation::Ahead,
+            (_, true, Some(0), Some(_)) => RemoteRelation::Behind,
+            (_, true, Some(_), Some(_)) => RemoteRelation::Diverged,
+            _ => RemoteRelation::Unknown,
         };
         Ok(Status {
             branch,
             head,
             upstream,
-            remote_url: self.remote_url(&profile.remote),
+            remote_url,
             publish_branch: format!("{}/{}", profile.remote, profile.branch),
             ahead,
             behind,
             remote_tip,
             last_fetch: record.map(|record| record.timestamp.clone()),
             operation,
+            merge,
+            relation,
+            fetch_unavailable: false,
             default_commit_message,
             changes,
         })
+    }
+
+    pub fn status_with_fetch_error(
+        &self,
+        profile: &Profile,
+        fetched: Option<&FetchRecord>,
+        unavailable: bool,
+    ) -> Result<Status> {
+        let mut status = self.status(profile, fetched)?;
+        status.fetch_unavailable = unavailable;
+        Ok(status)
     }
 
     pub fn fetch(&self, profile: &Profile, proxy: &Proxy) -> Result<FetchRecord> {
@@ -320,11 +502,129 @@ impl Repo<'_> {
     pub fn fast_forward(&self, profile: &Profile, fetched: &FetchRecord) -> Result<()> {
         self.ready()?;
         self.publish_branch(profile)?;
-        let tip = fetched
-            .tips
-            .get(&profile.branch)
-            .ok_or_else(|| AppError::new("branch", "远端发布分支尚不存在"))?;
-        self.run(&["merge", "--ff-only", "--no-edit", tip])?;
+        let tip = fetched_tip(profile, fetched)?;
+        if let Some(head) = self.head() {
+            let (ahead, behind) = self.ahead_behind(&head, tip)?;
+            if ahead > 0 && behind > 0 {
+                return Err(AppError::new(
+                    "diverged",
+                    "本地与远端各有提交，请在工作台选择「合并分叉」。",
+                ));
+            }
+        }
+        self.run(&[
+            "-c",
+            &Self::normal_merge_options(profile),
+            "merge",
+            "--ff-only",
+            "--no-edit",
+            "--no-autostash",
+            "--no-overwrite-ignore",
+            tip,
+        ])?;
+        Ok(())
+    }
+
+    pub fn merge_diverged(
+        &self,
+        profile: &Profile,
+        fetched: &FetchRecord,
+        expected_head: &str,
+        expected_tip: &str,
+    ) -> Result<()> {
+        self.ready()?;
+        self.publish_branch(profile)?;
+        let tip = fetched_tip(profile, fetched)?;
+        let head = self
+            .head()
+            .ok_or_else(|| AppError::new("git", "当前分支还没有提交"))?;
+        if head != expected_head || tip != expected_tip {
+            return Err(AppError::new(
+                "changed",
+                "本地或远端提交已变化，请查看最新状态后重试。",
+            ));
+        }
+        let (ahead, behind) = self.ahead_behind(&head, tip)?;
+        if ahead == 0 || behind == 0 {
+            return Err(AppError::new(
+                "git",
+                "本地与远端已没有分叉，请查看最新同步状态。",
+            ));
+        }
+        if !self
+            .bytes(&[
+                "--no-optional-locks",
+                "status",
+                "--porcelain",
+                "-z",
+                "--untracked-files=normal",
+                "--ignore-submodules=none",
+            ])?
+            .is_empty()
+        {
+            return Err(AppError::new(
+                "dirty",
+                "请先提交或妥善保存暂存区和工作区的更改，再合并分叉。",
+            ));
+        }
+
+        let merged = self.run(&[
+            "-c",
+            &Self::normal_merge_options(profile),
+            "merge",
+            "--no-ff",
+            "--no-edit",
+            "--no-autostash",
+            "--no-overwrite-ignore",
+            "-m",
+            &format!("合并远端 {}/{}", profile.remote, profile.branch),
+            tip,
+        ]);
+        if merged.is_err() && !self.bytes(&["ls-files", "--unmerged", "-z"])?.is_empty() {
+            return Err(AppError::new(
+                "conflict",
+                "合并遇到冲突，请在「更改」中处理。",
+            ));
+        }
+        merged.map(|_| ())
+    }
+
+    fn merge_metadata(&self) -> Result<(String, Vec<String>, String)> {
+        let [head_path, message_path] = self.git_paths(["MERGE_HEAD", "MERGE_MSG"])?;
+        let heads = fs::read_to_string(head_path)?;
+        let parents = heads.lines().map(str::to_owned).collect::<Vec<_>>();
+        for parent in &parents {
+            check_hash(parent)?;
+        }
+        let head = self
+            .head()
+            .ok_or_else(|| AppError::new("merge", "找不到合并前的本地提交"))?;
+        let mut digest = Sha256::new();
+        digest.update(head.as_bytes());
+        digest.update(heads.as_bytes());
+        let message = match fs::read(message_path) {
+            Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(error) => return Err(error.into()),
+        };
+        // Include message edits in confirmations for both Continue and Abort.
+        digest.update(message.as_bytes());
+        Ok((format!("{:x}", digest.finalize()), parents, message))
+    }
+
+    pub fn finish_merge(&self, expected: &str, abort: bool) -> Result<()> {
+        if self.operation()? != Operation::Merge || self.merge_metadata()?.0 != expected {
+            return Err(AppError::new("changed", "合并状态已变化，请刷新后重试。"));
+        }
+        if !abort && !self.bytes(&["ls-files", "--unmerged", "-z"])?.is_empty() {
+            return Err(AppError::new("conflict", "请先解决所有冲突文件。"));
+        }
+        let option = if abort { "--abort" } else { "--continue" };
+        let mut command = process::git_command(self.tools, self.root, None)?;
+        process::output(
+            command.env("GIT_EDITOR", "true").args(["merge", option]),
+            "Git",
+        )?;
         Ok(())
     }
 
@@ -351,7 +651,7 @@ impl Repo<'_> {
                 .map_err(|_| {
                     AppError::new(
                         "behind",
-                        "远端有尚未同步的提交。请先快进拉取，或在外部 Git 客户端处理分叉",
+                        "远端有尚未同步的提交，请先在工作台拉取或合并分叉。",
                     )
                 })?;
         }
@@ -490,7 +790,7 @@ impl Repo<'_> {
         let base = self.review_base(review)?;
         let raw = self.bytes(&[
             "diff",
-            "-M",
+            "-C",
             "--no-ext-diff",
             "--no-textconv",
             "--name-status",
@@ -528,6 +828,15 @@ impl Repo<'_> {
         }
         if let Some(hash) = commit {
             check_hash(hash)?;
+        } else if review.is_none()
+            && !self
+                .bytes(&["ls-files", "--unmerged", "-z", "--", path])?
+                .is_empty()
+        {
+            return Err(AppError::new(
+                "conflict",
+                "此文件尚未合并，请使用冲突视图。",
+            ));
         }
         let before_name = old_path.unwrap_or(path);
         let reviewed_base = review.map(|review| self.review_base(review)).transpose()?;
@@ -570,7 +879,7 @@ impl Repo<'_> {
         let mut args = if let Some((review, base)) = review.zip(reviewed_base.as_ref()) {
             vec![
                 "diff",
-                "-M",
+                "-C",
                 "--no-ext-diff",
                 "--no-textconv",
                 "--no-color",
@@ -584,7 +893,7 @@ impl Repo<'_> {
                 "--format=",
                 "--first-parent",
                 "--diff-merges=first-parent",
-                "-M",
+                "-C",
                 "--no-ext-diff",
                 "--no-textconv",
                 "--no-color",
@@ -596,7 +905,7 @@ impl Repo<'_> {
                 Layer::Index => vec![
                     "diff",
                     "--cached",
-                    "-M",
+                    "-C",
                     "--no-ext-diff",
                     "--no-textconv",
                     "--no-color",
@@ -604,7 +913,7 @@ impl Repo<'_> {
                 ],
                 Layer::Worktree => vec![
                     "diff",
-                    "-M",
+                    "-C",
                     "--no-ext-diff",
                     "--no-textconv",
                     "--no-color",
@@ -766,7 +1075,7 @@ impl Repo<'_> {
             "--format=",
             "--first-parent",
             "--diff-merges=first-parent",
-            "-M",
+            "-C",
             "--name-status",
             "-z",
             hash,
@@ -774,6 +1083,14 @@ impl Repo<'_> {
         ])?;
         Ok(parse_name_status(&raw))
     }
+}
+
+fn fetched_tip<'a>(profile: &Profile, fetched: &'a FetchRecord) -> Result<&'a str> {
+    fetched
+        .tips
+        .get(&profile.branch)
+        .map(String::as_str)
+        .ok_or_else(|| AppError::new("branch", "远端发布分支尚不存在"))
 }
 
 fn tracking_ref(profile: &Profile) -> String {
@@ -785,13 +1102,13 @@ fn parse_name_status(raw: &[u8]) -> Vec<Change> {
     let mut records = data.split_terminator('\0');
     let mut files = vec![];
     while let Some(status) = records.next() {
-        let Some(code) = status.chars().next() else {
+        let Some(&code) = status.as_bytes().first() else {
             continue;
         };
         let Some(first) = records.next() else {
             break;
         };
-        let (path, old) = if matches!(code, 'R' | 'C') {
+        let (path, old) = if matches!(code, b'R' | b'C') {
             let Some(path) = records.next() else {
                 break;
             };
@@ -799,7 +1116,12 @@ fn parse_name_status(raw: &[u8]) -> Vec<Change> {
         } else {
             (first, None)
         };
-        files.push(change(path, old, code, '.', false));
+        files.push(change(
+            path,
+            old,
+            FileState::from_code(code),
+            FileState::Clean,
+        ));
     }
     files
 }
@@ -837,33 +1159,41 @@ pub fn check_hash(value: &str) -> Result<()> {
     Ok(())
 }
 
-fn change(
-    path: &str,
-    old_path: Option<&str>,
-    index: char,
-    worktree: char,
-    conflict: bool,
-) -> Change {
+fn change(path: &str, old_path: Option<&str>, index: FileState, worktree: FileState) -> Change {
     Change {
         path: path.into(),
         old_path: old_path.map(str::to_owned),
         index,
         worktree,
-        conflict,
+        conflict: None,
+        submodule: None,
+        symlink: false,
         staged: None,
         unstaged: None,
         index_revision: None,
         index_blob: None,
     }
 }
-fn parse_status(raw: &[u8]) -> Vec<Change> {
-    let decoded = String::from_utf8_lossy(raw);
+fn parse_status(raw: &[u8]) -> Result<Vec<Change>> {
+    let decoded = std::str::from_utf8(raw).map_err(|_| {
+        AppError::new(
+            "gitPath",
+            "仓库包含无法表示为 UTF-8 的文件名，请在外部 Git 客户端处理。",
+        )
+    })?;
     let mut entries = decoded.split_terminator('\0');
     let mut changes = vec![];
     while let Some(entry) = entries.next() {
-        if let Some(path) = entry.strip_prefix("? ") {
-            changes.push(change(path, None, '?', '?', false));
-            continue;
+        if let Some((kind, path)) = entry.split_once(' ') {
+            if matches!(kind, "?" | "!") {
+                changes.push(change(
+                    path,
+                    None,
+                    FileState::Clean,
+                    FileState::from_code(kind.as_bytes()[0]),
+                ));
+                continue;
+            }
         }
         let count = match entry.as_bytes().first() {
             Some(b'1') => 9,
@@ -876,14 +1206,27 @@ fn parse_status(raw: &[u8]) -> Vec<Change> {
             continue;
         }
         let old = if count == 10 { entries.next() } else { None };
-        let mut xy = fields[1].chars();
-        let mut file = change(
-            fields[count - 1],
-            old,
-            xy.next().unwrap(),
-            xy.next().unwrap(),
-            count == 11,
-        );
+        let xy = fields[1].as_bytes();
+        let unmerged = count == 11;
+        let (index, worktree) = if unmerged {
+            (FileState::Clean, FileState::Clean)
+        } else {
+            (FileState::from_code(xy[0]), FileState::from_code(xy[1]))
+        };
+        let mut file = change(fields[count - 1], old, index, worktree);
+        if unmerged {
+            file.conflict = Some(ConflictKind::from_xy(fields[1]));
+        }
+        let modes = &fields[3..if unmerged { 7 } else { 6 }];
+        file.symlink = modes.contains(&"120000");
+        let sub = fields[2].as_bytes();
+        if sub.len() == 4 && (sub[0] == b'S' || modes.contains(&"160000")) {
+            file.submodule = Some(Submodule {
+                commit_changed: sub[1] == b'C',
+                modified: sub[2] == b'M',
+                untracked: sub[3] == b'U',
+            });
+        }
         // Porcelain v2 ordinary and rename records carry the stage-0 blob and mode.
         if count != 11 && matches!(fields[4], "100644" | "100755") {
             file.index_blob = Some(fields[7].into());
@@ -895,7 +1238,7 @@ fn parse_status(raw: &[u8]) -> Vec<Change> {
         });
         changes.push(file);
     }
-    changes
+    Ok(changes)
 }
 fn numstat(raw: &[u8]) -> BTreeMap<String, Stats> {
     let decoded = String::from_utf8_lossy(raw);

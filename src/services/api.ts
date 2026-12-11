@@ -16,13 +16,30 @@ export type Section = { directory: string; template: string | null; extension: '
 export type Identity = { name: string; email: string }
 
 type Stats = { added: number | null; deleted: number | null }
-export type Change = { path: string; oldPath: string | null; index: string; worktree: string; conflict: boolean; staged: Stats | null; unstaged: Stats | null; indexRevision: string | null }
+export type FileState = '.' | 'A' | 'M' | 'D' | 'R' | 'C' | 'T' | '?' | '!' | 'unknown'
+export type ConflictKind = 'DD' | 'AU' | 'UD' | 'UA' | 'DU' | 'AA' | 'UU' | 'unknown'
+export type Operation = 'normal' | 'merge' | 'rebase' | 'cherryPick' | 'revert' | 'am' | 'sequencer' | 'bisect'
+export type RemoteRelation = 'unknown' | 'synced' | 'ahead' | 'behind' | 'diverged' | 'noUpstream' | 'unavailable'
+export type Change = {
+  path: string; oldPath: string | null; index: FileState; worktree: FileState; conflict: ConflictKind | null
+  staged: Stats | null; unstaged: Stats | null; indexRevision: string | null
+  submodule: { commitChanged: boolean; modified: boolean; untracked: boolean } | null; symlink: boolean
+}
 export type Status = {
   branch: string; head: string | null; upstream: string | null; remoteUrl: string | null; publishBranch: string;
-  ahead: number | null; behind: number | null; remoteTip: string | null; lastFetch: string | null; operation: string | null; changes: Change[];
+  ahead: number | null; behind: number | null; remoteTip: string | null; lastFetch: string | null; operation: Operation; changes: Change[];
+  merge: { version: string; message: string } | null; relation: RemoteRelation; fetchUnavailable: boolean;
   defaultCommitMessage: string | null;
 }
 export type Layer = 'index' | 'worktree' | 'untracked'
+export type ConflictBlock = { before: string; raw: string; current: string; incoming: string; base: string | null }
+export type ConflictDocument = { blocks: ConflictBlock[]; tail: string }
+export type ConflictSide = { present: boolean; text: string | null; image: string | null }
+export type ConflictData = {
+  kind: ConflictKind; version: string; base: ConflictSide; current: ConflictSide; incoming: ConflictSide
+  document: ConflictDocument | null; canChooseFile: boolean; canStage: boolean; notice: string | null
+}
+export type Resolution = { kind: 'text'; content: string } | { kind: 'current' | 'incoming' | 'stage' }
 export type Patch = { text: string; notice: string | null; before: string | null; after: string | null }
 export type Review = { branch: string; head: string | null; tree: string }
 export type Commit = { hash: string; author: string; date: string; subject: string }

@@ -1,5 +1,5 @@
 use crate::{
-    config::{self, Kind, Profile, Proxy, ProxyMode},
+    config::{self, FetchRecord, Kind, Profile, Proxy, ProxyMode},
     content, git, preview, process,
 };
 use std::{
@@ -48,6 +48,12 @@ impl Fixture {
     fn suggested_message(&self, profile: &Profile) -> Option<String> {
         let status = serde_json::to_value(self.repo().status(profile, None).unwrap()).unwrap();
         status["defaultCommitMessage"].as_str().map(str::to_owned)
+    }
+    fn status(&self) -> serde_json::Value {
+        serde_json::to_value(self.repo().status(&Profile::default(), None).unwrap()).unwrap()
+    }
+    fn conflict(&self, path: &str) -> serde_json::Value {
+        serde_json::to_value(self.repo().conflict(path).unwrap()).unwrap()
     }
 }
 
@@ -373,7 +379,7 @@ fn stage_checks_operation_markers_in_separate_git_directory() {
     let repo = fixture.repo();
     let paths = ["动态.md".into()];
     let status = serde_json::to_value(repo.status(&Profile::default(), None).unwrap()).unwrap();
-    assert_eq!(status["operation"], "Bisect");
+    assert_eq!(status["operation"], "bisect");
     assert_eq!(repo.stage(&paths, true).unwrap_err().code, "gitOperation");
     assert!(fixture.run(&["ls-files"]).is_empty());
 
@@ -408,13 +414,18 @@ fn fetch_pull_divergence_and_push_retry() {
         ],
     );
     fixture.run(&["remote", "add", "origin", &config::display(&remote)]);
-    fixture.write("start.md", "base\n");
+    let diary = "# 日记\n\n开头\n\n第一节\n\n第二节\n\n结尾\n";
+    fixture.write("start.md", diary);
     repo.stage(&["start.md".into()], true).unwrap();
     let commit = repo
         .commit(&profile, &repo.review(&profile).unwrap(), "first")
         .unwrap();
     let fetched = repo.fetch(&profile, &direct).unwrap();
     assert!(fetched.tips.is_empty());
+    let unknown = serde_json::to_value(repo.status(&profile, None).unwrap()).unwrap();
+    assert_eq!(unknown["relation"], "unknown");
+    let no_upstream = serde_json::to_value(repo.status(&profile, Some(&fetched)).unwrap()).unwrap();
+    assert_eq!(no_upstream["relation"], "noUpstream");
     assert_eq!(
         repo.push(&profile, &direct, &fetched, Some(&"0".repeat(40)))
             .unwrap_err()
@@ -429,6 +440,7 @@ fn fetch_pull_divergence_and_push_retry() {
     let after_push = serde_json::to_value(repo.status(&profile, Some(&fetched)).unwrap()).unwrap();
     assert_eq!(after_push["ahead"], 0);
     assert_eq!(after_push["behind"], 0);
+    assert_eq!(after_push["relation"], "synced");
     assert_eq!(after_push["remoteTip"], commit);
     assert_eq!(after_push["lastFetch"], fetched.timestamp);
     local_git(
@@ -459,25 +471,36 @@ fn fetch_pull_divergence_and_push_retry() {
     let new = repo.fetch(&profile, &direct).unwrap();
     let status = serde_json::to_value(repo.status(&profile, Some(&new)).unwrap()).unwrap();
     assert_eq!(status["behind"], 1);
+    assert_eq!(status["relation"], "behind");
     let before = fixture.root.join("other.md");
     assert!(!before.exists());
     repo.fast_forward(&profile, &new).unwrap();
     assert!(before.exists());
 
-    fixture.write("start.md", "local change\n");
+    let local_diary = diary.replace("开头\n", "开头\n\n{/* truncate */}\n");
+    fixture.write("start.md", &local_diary);
     repo.stage(&["start.md".into()], true).unwrap();
     let only_local = repo
         .commit(&profile, &repo.review(&profile).unwrap(), "local change")
         .unwrap();
     fs::write(mirror.join("other.md"), "another remote change\n").unwrap();
-    local_git(&mirror, &["add", "--", "other.md"]);
+    fs::write(
+        mirror.join("start.md"),
+        diary.replace("结尾", "远端更新的结尾"),
+    )
+    .unwrap();
+    local_git(&mirror, &["add", "--", "other.md", "start.md"]);
     local_git(&mirror, &["commit", "-m", "remote progress again"]);
     local_git(&mirror, &["push", "origin", "main"]);
     let diverged = repo.fetch(&profile, &direct).unwrap();
     let status = serde_json::to_value(repo.status(&profile, Some(&diverged)).unwrap()).unwrap();
     assert_eq!(status["behind"], 1);
     assert_eq!(status["ahead"], 1);
-    assert!(repo.fast_forward(&profile, &diverged).is_err());
+    assert_eq!(status["relation"], "diverged");
+    assert_eq!(
+        repo.fast_forward(&profile, &diverged).unwrap_err().code,
+        "diverged"
+    );
     assert_eq!(
         repo.push(&profile, &direct, &diverged, None)
             .unwrap_err()
@@ -490,10 +513,64 @@ fn fetch_pull_divergence_and_push_retry() {
     fs::rename(&remote, &backup).unwrap();
     assert!(repo.fetch(&profile, &direct).is_err());
     assert_eq!(fixture.run(&["rev-parse", "HEAD"]), only_local);
-    // Restore a working endpoint whose upstream is already an ancestor of the same local commit.
     fs::rename(&backup, &remote).unwrap();
-    fixture.run(&["merge", "--no-edit", "origin/main"]);
+
+    let remote_tip = &diverged.tips["main"];
+    let merge = || repo.merge_diverged(&profile, &diverged, &only_local, remote_tip);
+    assert_eq!(
+        repo.merge_diverged(&profile, &diverged, &only_local, &tip)
+            .unwrap_err()
+            .code,
+        "changed"
+    );
+    fixture.write("start.md", "staged draft\n");
+    repo.stage(&["start.md".into()], true).unwrap();
+    fixture.write("start.md", "unstaged draft\n");
+    let index = fixture.run(&["write-tree"]);
+    assert_eq!(merge().unwrap_err().code, "dirty");
+    assert_eq!(fixture.run(&["write-tree"]), index);
+    assert_eq!(
+        fs::read_to_string(fixture.root.join("start.md")).unwrap(),
+        "unstaged draft\n"
+    );
+    fixture.run(&[
+        "restore",
+        "--source=HEAD",
+        "--staged",
+        "--worktree",
+        "--",
+        "start.md",
+    ]);
+    assert_eq!(fixture.run(&["rev-parse", "HEAD"]), only_local);
+
+    fixture.run(&["config", "--local", "branch.main.mergeOptions", "--squash"]);
+    merge().unwrap();
     let merged = fixture.run(&["rev-parse", "HEAD"]);
+    assert_eq!(
+        fixture.run(&["show", "-s", "--format=%P"]),
+        format!("{only_local} {remote_tip}")
+    );
+    assert_eq!(
+        fs::read_to_string(fixture.root.join("start.md")).unwrap(),
+        local_diary.replace("结尾", "远端更新的结尾")
+    );
+    let status = serde_json::to_value(repo.status(&profile, Some(&diverged)).unwrap()).unwrap();
+    assert_eq!(status["behind"], 0);
+    assert_eq!(status["relation"], "ahead");
+    assert!(status["changes"].as_array().unwrap().is_empty());
+    fs::rename(&remote, &backup).unwrap();
+    let failed = serde_json::to_value(
+        repo.status_with_fetch_error(&profile, Some(&diverged), true)
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(failed["relation"], "ahead");
+    assert_eq!(failed["fetchUnavailable"], true);
+    assert!(repo
+        .push(&profile, &direct, &diverged, Some(&merged))
+        .is_err());
+    assert_eq!(fixture.run(&["rev-parse", "HEAD"]), merged);
+    fs::rename(&backup, &remote).unwrap();
     assert_eq!(
         repo.push(
             &profile,
@@ -505,6 +582,418 @@ fn fetch_pull_divergence_and_push_retry() {
         merged
     );
     assert_eq!(fixture.run(&["rev-parse", "HEAD"]), merged);
+}
+
+#[test]
+fn diverged_merge_leaves_conflicts_available_to_resolve_or_abort() {
+    let fixture = Fixture::new();
+    let repo = fixture.repo();
+    let profile = Profile::default();
+    let path = "日记.mdx";
+    fixture.write(path, "原文\n");
+    fixture.run(&["add", "--", path]);
+    fixture.run(&["commit", "-m", "baseline"]);
+    fixture.run(&["switch", "-c", "other"]);
+    fixture.write(path, "远端正文\n");
+    fixture.run(&["commit", "-am", "remote"]);
+    let tip = fixture.run(&["rev-parse", "HEAD"]);
+    fixture.run(&["switch", "main"]);
+    fixture.write(path, "本地正文\n");
+    fixture.run(&["commit", "-am", "local"]);
+    let head = fixture.run(&["rev-parse", "HEAD"]);
+    let fetched = FetchRecord {
+        timestamp: String::new(),
+        remote: profile.remote.clone(),
+        tips: [(profile.branch.clone(), tip.clone())].into(),
+    };
+    assert_eq!(
+        repo.merge_diverged(&profile, &fetched, &head, &tip)
+            .unwrap_err()
+            .code,
+        "conflict"
+    );
+    assert_eq!(fixture.run(&["rev-parse", "HEAD"]), head);
+    assert_eq!(fixture.run(&["rev-parse", "MERGE_HEAD"]), tip);
+    let status = serde_json::to_value(repo.status(&profile, None).unwrap()).unwrap();
+    assert_eq!(status["changes"][0]["path"], path);
+    assert_eq!(status["changes"][0]["conflict"], "UU");
+    assert_eq!(
+        repo.finish_merge(status["merge"]["version"].as_str().unwrap(), false)
+            .unwrap_err()
+            .code,
+        "conflict"
+    );
+    repo.finish_merge(status["merge"]["version"].as_str().unwrap(), true)
+        .unwrap();
+    assert_eq!(fixture.run(&["rev-parse", "HEAD"]), head);
+    assert_eq!(
+        fs::read_to_string(fixture.root.join(path)).unwrap(),
+        "本地正文\n"
+    );
+    assert!(fixture.run(&["status", "--porcelain"]).is_empty());
+}
+
+#[test]
+fn conflict_workflow_handles_git_markers_and_external_updates() {
+    let fixture = Fixture::new();
+    let repo = fixture.repo();
+    let diary = "博客/日记 [1] #.mdx";
+    let extra = "冲突.md";
+    fixture.write(".gitattributes", "*.mdx conflict-marker-size=12 eol=crlf\n");
+    fixture.run(&["config", "merge.conflictStyle", "zdiff3"]);
+    fixture.run(&["config", "core.editor", "false"]);
+    let base = "标题\n\n第一段\n\n间隔 1\n间隔 2\n间隔 3\n间隔 4\n间隔 5\n\n第二段\n\n结尾\n";
+    fixture.write(diary, base);
+    fixture.write(extra, "base\n");
+    fixture.run(&["add", "--", ".gitattributes", diary, extra]);
+    fixture.run(&["commit", "-m", "base"]);
+    fixture.run(&["switch", "-c", "incoming"]);
+    fixture.write(
+        diary,
+        base.replace("第一段", "传入一")
+            .replace("第二段", "传入二")
+            .replace("标题", "自动合并的标题"),
+    );
+    fixture.write(extra, "incoming\n");
+    fixture.run(&["commit", "-am", "incoming"]);
+    fixture.run(&["switch", "main"]);
+    fixture.write(
+        diary,
+        base.replace("第一段", "当前一").replace("第二段", "当前二"),
+    );
+    fixture.write(extra, "local\n");
+    fixture.run(&["commit", "-am", "local"]);
+    let local = fixture.run(&["rev-parse", "HEAD"]);
+    assert!(repo.run(&["merge", "--no-edit", "incoming"]).is_err());
+    let status = fixture.status();
+    assert_eq!(status["operation"], "merge");
+    assert_eq!(status["changes"].as_array().unwrap().len(), 2);
+    assert!(status["merge"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("incoming"));
+    assert_eq!(
+        repo.diff(diary, None, git::Layer::Index, None, None)
+            .err()
+            .unwrap()
+            .code,
+        "conflict"
+    );
+    let view = fixture.conflict(diary);
+    let blocks = view["document"]["blocks"].as_array().unwrap();
+    assert_eq!(blocks.len(), 2);
+    assert!(blocks[0]["raw"]
+        .as_str()
+        .unwrap()
+        .starts_with("<<<<<<<<<<<<"));
+    assert!(blocks[0]["base"].as_str().unwrap().contains("第一段"));
+    let version = view["version"].as_str().unwrap();
+    let bad = fs::read_to_string(fixture.root.join(diary)).unwrap();
+    assert_eq!(
+        repo.resolve_conflict(
+            diary,
+            version,
+            git::Resolution::Text {
+                content: bad.clone()
+            }
+        )
+        .unwrap_err()
+        .code,
+        "input"
+    );
+    fixture.write(diary, format!("{bad}外部编辑\r\n"));
+    assert_eq!(
+        repo.resolve_conflict(
+            diary,
+            version,
+            git::Resolution::Text {
+                content: "stale".into()
+            }
+        )
+        .unwrap_err()
+        .code,
+        "changed"
+    );
+    let view = fixture.conflict(diary);
+    let blocks = view["document"]["blocks"].as_array().unwrap();
+    let mut result = String::new();
+    for (block, side) in blocks.iter().zip(["current", "incoming"]) {
+        result.push_str(block["before"].as_str().unwrap());
+        result.push_str(block[side].as_str().unwrap());
+    }
+    result.push_str(view["document"]["tail"].as_str().unwrap());
+    assert!(
+        result.contains("自动合并的标题") && result.contains("当前一") && result.contains("传入二")
+    );
+    assert!(result.contains("外部编辑\r\n"));
+    repo.resolve_conflict(
+        diary,
+        view["version"].as_str().unwrap(),
+        git::Resolution::Text {
+            content: result.clone(),
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        fs::read_to_string(fixture.root.join(diary)).unwrap(),
+        result
+    );
+    assert_eq!(
+        fixture.status()["changes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|file| !file["conflict"].is_null())
+            .count(),
+        1
+    );
+
+    fixture.write(extra, "externally resolved\n");
+    fixture.run(&["add", "--", extra]);
+    let status = fixture.status();
+    assert_eq!(status["operation"], "merge");
+    assert!(status["changes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|file| file["conflict"].is_null()));
+    repo.finish_merge(status["merge"]["version"].as_str().unwrap(), false)
+        .unwrap();
+    assert_eq!(fixture.status()["operation"], "normal");
+    assert!(fixture
+        .run(&["show", "-s", "--format=%P"])
+        .starts_with(&local));
+}
+
+#[test]
+fn native_merge_allows_a_merge_commit_with_no_staged_difference() {
+    let fixture = Fixture::new();
+    let repo = fixture.repo();
+    fixture.write("entry.md", "base\n");
+    fixture.run(&["add", "--", "entry.md"]);
+    fixture.run(&["commit", "-m", "base"]);
+    fixture.run(&["switch", "-c", "incoming"]);
+    fixture.write("entry.md", "incoming\n");
+    fixture.run(&["commit", "-am", "incoming"]);
+    fixture.run(&["switch", "main"]);
+    fixture.write("entry.md", "current\n");
+    fixture.run(&["commit", "-am", "current"]);
+    let head = fixture.run(&["rev-parse", "HEAD"]);
+    assert!(repo.run(&["merge", "--no-edit", "incoming"]).is_err());
+    fixture.write("entry.md", "current\n");
+    let view = fixture.conflict("entry.md");
+    assert_eq!(view["canStage"], true);
+    repo.resolve_conflict(
+        "entry.md",
+        view["version"].as_str().unwrap(),
+        git::Resolution::Stage,
+    )
+    .unwrap();
+    assert!(fixture.run(&["diff", "--cached", "--name-only"]).is_empty());
+    let status = fixture.status();
+    assert_eq!(status["operation"], "merge");
+    assert!(status["changes"].as_array().unwrap().is_empty());
+    assert!(repo.review(&Profile::default()).is_err());
+    repo.finish_merge(status["merge"]["version"].as_str().unwrap(), false)
+        .unwrap();
+    assert_eq!(fixture.run(&["rev-parse", "HEAD^1"]), head);
+    assert_eq!(fixture.run(&["diff", "HEAD^1", "HEAD", "--name-only"]), "");
+}
+
+#[test]
+fn conflict_workflow_previews_images_and_handles_add_delete_cases() {
+    let fixture = Fixture::new();
+    let repo = fixture.repo();
+    fixture.write("deleted.md", "base\n");
+    fixture.write("both-deleted.md", "base\n");
+    fixture.write("image.png", b"\x89PNG\r\n\x1a\n\0base");
+    fixture.run(&["add", "--", "deleted.md", "both-deleted.md", "image.png"]);
+    fixture.run(&["commit", "-m", "base"]);
+    fixture.run(&["switch", "-c", "incoming"]);
+    fixture.run(&["rm", "--", "deleted.md", "both-deleted.md"]);
+    fixture.write("image.png", b"\x89PNG\r\n\x1a\n\0incoming");
+    fixture.write("both-added.md", "incoming\n");
+    fixture.run(&["add", "--", "image.png", "both-added.md"]);
+    fixture.run(&["commit", "-m", "incoming"]);
+    fixture.run(&["switch", "main"]);
+    fixture.write("deleted.md", "modified\n");
+    fixture.run(&["rm", "--", "both-deleted.md"]);
+    fixture.write("image.png", b"\x89PNG\r\n\x1a\n\0current");
+    fixture.write("both-added.md", "current\n");
+    fixture.run(&["add", "--", "deleted.md", "image.png", "both-added.md"]);
+    fixture.run(&["commit", "-m", "current"]);
+    assert!(repo.run(&["merge", "--no-edit", "incoming"]).is_err());
+    let image = fixture.conflict("image.png");
+    for side in ["current", "incoming"] {
+        assert!(image[side]["image"]
+            .as_str()
+            .unwrap()
+            .starts_with("data:image/png"));
+    }
+    repo.resolve_conflict(
+        "image.png",
+        image["version"].as_str().unwrap(),
+        git::Resolution::Incoming,
+    )
+    .unwrap();
+    assert!(fs::read(fixture.root.join("image.png"))
+        .unwrap()
+        .ends_with(b"incoming"));
+    let added = fixture.conflict("both-added.md");
+    assert_eq!(added["kind"], "AA");
+    assert_eq!(added["base"]["present"], false);
+    assert_eq!(added["document"]["blocks"].as_array().unwrap().len(), 1);
+    let deletion = fixture.conflict("deleted.md");
+    assert_eq!(deletion["kind"], "UD");
+    assert_eq!(deletion["incoming"]["present"], false);
+    repo.resolve_conflict(
+        "deleted.md",
+        deletion["version"].as_str().unwrap(),
+        git::Resolution::Incoming,
+    )
+    .unwrap();
+    assert!(
+        !fixture.root.join("deleted.md").exists() && !fixture.root.join("both-deleted.md").exists()
+    );
+}
+
+#[test]
+fn status_distinguishes_regular_resources_and_all_unmerged_stage_combinations() {
+    let fixture = Fixture::new();
+    fixture.write(".gitignore", "hidden.txt\n");
+    for path in ["rename.md", "mixed.md", "delete.md", "copy-source.md"] {
+        fixture.write(path, format!("{path}\n"));
+    }
+    fixture.run(&[
+        "add",
+        "--",
+        ".gitignore",
+        "rename.md",
+        "mixed.md",
+        "delete.md",
+        "copy-source.md",
+    ]);
+    fixture.run(&["commit", "-m", "base"]);
+    fixture.run(&["mv", "--", "rename.md", "改名 [1].md"]);
+    fixture.run(&["rm", "--", "delete.md"]);
+    fixture.write("mixed.md", "index version\n");
+    fixture.write("added.md", "index version\n");
+    fixture.run(&["add", "--", "mixed.md", "added.md"]);
+    fixture.write("mixed.md", "worktree version\n");
+    fixture.write("added.md", "worktree version\n");
+    fixture.write("未跟踪 #.md", "new\n");
+    fixture.write("hidden.txt", "ignored\n");
+    let status = fixture.status();
+    let files = status["changes"].as_array().unwrap();
+    for (path, index, worktree) in [
+        ("改名 [1].md", "R", "."),
+        ("mixed.md", "M", "M"),
+        ("added.md", "A", "M"),
+        ("delete.md", "D", "."),
+        ("未跟踪 #.md", ".", "?"),
+    ] {
+        let file = files.iter().find(|file| file["path"] == path).unwrap();
+        assert_eq!(
+            (&file["index"], &file["worktree"]),
+            (&serde_json::json!(index), &serde_json::json!(worktree))
+        );
+        assert!(file["conflict"].is_null());
+    }
+    assert!(files.iter().all(|file| file["path"] != "hidden.txt"));
+    assert_eq!(
+        files.iter().find(|file| file["index"] == "R").unwrap()["oldPath"],
+        "rename.md"
+    );
+    for (layer, expected, unexpected) in [
+        (git::Layer::Index, "+index version", "+worktree version"),
+        (git::Layer::Worktree, "+worktree version", "+index version"),
+    ] {
+        let patch = serde_json::to_value(
+            fixture
+                .repo()
+                .diff("mixed.md", None, layer, None, None)
+                .unwrap(),
+        )
+        .unwrap();
+        let patch = patch["text"].as_str().unwrap();
+        assert!(patch.contains(expected) && !patch.contains(unexpected));
+    }
+
+    // Populate real index stages, including DD/AU/UA that normal same-path merges usually resolve.
+    let sha = fixture.run(&["rev-parse", "HEAD:copy-source.md"]);
+    let mut rows = String::new();
+    let kinds = [
+        ("DD", &[1][..]),
+        ("AU", &[2]),
+        ("UD", &[1, 2]),
+        ("UA", &[3]),
+        ("DU", &[1, 3]),
+        ("AA", &[2, 3]),
+        ("UU", &[1, 2, 3]),
+    ];
+    for (kind, stages) in kinds {
+        for stage in stages {
+            rows.push_str(&format!("100644 {sha} {stage}\t{kind}.md\n"));
+        }
+    }
+    let input = tempfile::NamedTempFile::new().unwrap();
+    fs::write(input.path(), rows).unwrap();
+    let mut command = process::git_command(&fixture.tools, &fixture.root, None).unwrap();
+    process::output(
+        command
+            .args(["update-index", "--index-info"])
+            .stdin(fs::File::open(input.path()).unwrap()),
+        "Git",
+    )
+    .unwrap();
+    let status = fixture.status();
+    let files = status["changes"].as_array().unwrap();
+    for (kind, _) in kinds {
+        let file = files
+            .iter()
+            .find(|file| file["path"] == format!("{kind}.md"))
+            .unwrap();
+        assert_eq!(file["conflict"], kind);
+        assert_eq!(file["index"], ".");
+        assert_eq!(file["worktree"], ".");
+        assert_eq!(fixture.conflict(&format!("{kind}.md"))["kind"], kind);
+    }
+}
+
+#[test]
+fn external_rebase_and_external_merge_completion_are_visible() {
+    let fixture = Fixture::new();
+    let repo = fixture.repo();
+    fixture.write("entry.md", "base\n");
+    fixture.run(&["add", "--", "entry.md"]);
+    fixture.run(&["commit", "-m", "base"]);
+    fixture.run(&["switch", "-c", "incoming"]);
+    fixture.write("entry.md", "incoming\n");
+    fixture.run(&["commit", "-am", "incoming"]);
+    fixture.run(&["switch", "main"]);
+    fixture.write("entry.md", "current\n");
+    fixture.run(&["commit", "-am", "current"]);
+    assert!(repo.run(&["rebase", "incoming"]).is_err());
+    assert_eq!(fixture.status()["operation"], "rebase");
+    assert_eq!(fixture.conflict("entry.md")["version"], "");
+    assert_eq!(repo.finish_merge("", false).unwrap_err().code, "changed");
+    assert_eq!(
+        repo.stage(&["entry.md".into()], true).unwrap_err().code,
+        "gitOperation"
+    );
+    fixture.run(&["rebase", "--abort"]);
+    assert!(repo.run(&["merge", "--no-edit", "incoming"]).is_err());
+    let version = fixture.status()["merge"]["version"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    fixture.run(&["add", "--", "entry.md"]);
+    fixture.run(&["commit", "--no-edit"]);
+    assert_eq!(fixture.status()["operation"], "normal");
+    assert_eq!(
+        repo.finish_merge(&version, true).unwrap_err().code,
+        "changed"
+    );
 }
 
 #[test]
@@ -602,7 +1091,7 @@ fn binary_deleted_and_conflict_diffs() {
     fixture.run(&["switch", "main"]);
     assert!(repo.run(&["merge", "other"]).is_err());
     let status = serde_json::to_value(repo.status(&profile, None).unwrap()).unwrap();
-    assert_eq!(status["changes"][0]["conflict"], true);
+    assert_eq!(status["changes"][0]["conflict"], "UU");
     assert!(repo.review(&profile).is_err());
 }
 

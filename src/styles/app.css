@@ -246,6 +246,14 @@ progress { accent-color: var(--primary); max-width: 100%; }
 .sync-counters strong { color: var(--fg); font-size: 28px; line-height: 1.1; font-variant-numeric: tabular-nums; }
 .sync-time { margin-top: var(--space-1); font-size: var(--text-xs); }
 .warning-inline { display: flex; align-items: center; gap: 6px; margin-top: var(--space-2); color: var(--warning); }
+.conflict-content { display: grid; gap: var(--space-3); padding: var(--space-3); }
+.conflict-content textarea { width: 100%; font-family: monospace; }
+.conflict-content pre { margin: var(--space-2) 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+.conflict-content summary { cursor: pointer; }
+.conflict-sides { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 180px), 1fr)); gap: var(--space-3); }
+.conflict-sides > *, .conflict-block { min-width: 0; margin: 0; padding: var(--space-2); border: 1px solid var(--border); }
+.conflict-sides img { display: block; max-width: 100%; max-height: 320px; object-fit: contain; }
+.conflict-block { display: grid; gap: var(--space-2); }
 .quick-section > .section-top { margin-bottom: var(--space-2); }
 .quick-create { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: var(--workspace-gap); }
 .quick-tile {

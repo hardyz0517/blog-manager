@@ -29,10 +29,10 @@ export function useAutoFetch(root: string | undefined, enabled: boolean, idle: b
       try {
         await repository(repo, 'autoFetch')
         attempt.delay = period
-        refresh(repo)
       } catch {
         attempt.delay = Math.min(attempt.delay * 2, maxDelay)
       } finally {
+        refresh(repo)
         attempt.next = Date.now() + attempt.delay
         attempt.pending = false
         if (active) schedule()

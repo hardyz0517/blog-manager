@@ -16,7 +16,10 @@ export const DiffView = memo(function DiffView({ root, file, revision = 0, commi
 }) {
   const oldPath = layer === 'untracked' || layer === 'worktree' && !['R', 'C'].includes(file.worktree) ? null : file.oldPath
   const key = JSON.stringify([root, file.path, oldPath, layer, commit])
-  const patch = useLoad(key, () => repository<Patch>(root, 'diff', { path: file.path, oldPath, layer, commit }), revision)
+  const special = file.submodule ? '子模块'
+    + [file.submodule.commitChanged && '提交变化', file.submodule.modified && '有修改文件', file.submodule.untracked && '有未跟踪文件'].filter(Boolean).map(label => ` · ${label}`).join('')
+    : file.symlink ? '符号链接' : null
+  const patch = useLoad(special ? null : key, () => repository<Patch>(root, 'diff', { path: file.path, oldPath, layer, commit }), revision)
   const parsed = useMemo(() => {
     if (!patch.data?.text) return { files: [], error: false }
     try {
@@ -43,7 +46,8 @@ export const DiffView = memo(function DiffView({ root, file, revision = 0, commi
       <span className="muted">{{ index: 'HEAD → Index', worktree: 'Index → Working Tree', untracked: '新增文件' }[layer]}</span></div>}
     <ScrollArea className="diff-scroll" label="文件差异" horizontal>
       <Message>{patch.error}</Message>
-      {patch.loading && !patch.data ? <Pending label="加载文件差异…" /> : patch.data?.notice ? <>
+      {special ? <Empty title={special}>在外部 Git 客户端查看此类文件的差异。</Empty>
+        : patch.loading && !patch.data ? <Pending label="加载文件差异…" /> : patch.data?.notice ? <>
         {(!onLayer || !hasImages) && <Empty title={patch.data.notice} />}
         {hasImages && <div className="image-diff">
           {patch.data.before && <figure><figcaption>修改前</figcaption><img src={patch.data.before} alt="修改前的图片" /></figure>}

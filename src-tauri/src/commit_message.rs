@@ -1,7 +1,7 @@
 use crate::{
     config::{Kind, Profile},
     content::markdown_metadata,
-    git::Change,
+    git::{Change, FileState::*},
 };
 use chrono::NaiveDate;
 use serde_yaml_ng::Value;
@@ -20,9 +20,9 @@ pub(crate) fn suggest<'a>(
 
     if let Some(kind) = content_kind(profile, first) {
         if files.iter().all(|file| {
-            matches!(file.index, 'A' | 'M') && content_kind(profile, file) == Some(kind)
+            matches!(file.index, Added | Modified) && content_kind(profile, file) == Some(kind)
         }) {
-            let all_added = files.iter().all(|file| file.index == 'A');
+            let all_added = files.iter().all(|file| file.index == Added);
             let (verb, unit) = match (kind, all_added) {
                 (Kind::Blog, true) => ("新增", "篇博客文章"),
                 (Kind::Docs, true) => ("新增", "篇知识笔记"),
@@ -38,7 +38,7 @@ pub(crate) fn suggest<'a>(
     let article = files
         .iter()
         .copied()
-        .find(|file| file.index == 'A' && content_kind(profile, file) == Some(Kind::Blog));
+        .find(|file| file.index == Added && content_kind(profile, file) == Some(Kind::Blog));
     if let Some(article) = article {
         let images = files
             .iter()
@@ -46,7 +46,7 @@ pub(crate) fn suggest<'a>(
             .filter(|file| file.path != article.path);
         if images
             .clone()
-            .all(|file| matches!(file.index, 'A' | 'M') && is_image(file))
+            .all(|file| matches!(file.index, Added | Modified) && is_image(file))
         {
             if let Some(raw) = read(article) {
                 let (body, metadata) = markdown_metadata(&raw);
@@ -68,8 +68,8 @@ pub(crate) fn suggest<'a>(
 fn single(profile: &Profile, file: &Change, read: impl Fn(&Change) -> Option<String>) -> String {
     let name = filename(&file.path);
     match file.index {
-        'D' => return format!("删除：{name}"),
-        'R' => {
+        Deleted => return format!("删除：{name}"),
+        Renamed => {
             if let Some(old) = &file.old_path {
                 return format!("重命名：{} → {name}", filename(old));
             }
@@ -78,7 +78,7 @@ fn single(profile: &Profile, file: &Change, read: impl Fn(&Change) -> Option<Str
     }
 
     let kind = content_kind(profile, file);
-    let added = file.index == 'A';
+    let added = file.index == Added;
     let prefix = match (kind, added) {
         (Some(Kind::Blog), true) => "新增文章",
         (Some(Kind::Blog), false) => "更新文章",

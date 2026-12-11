@@ -26,6 +26,7 @@ struct Context {
     settings: Mutex<Settings>,
     repository_write: Mutex<()>,
     remote_sync: Mutex<()>,
+    fetch_unavailable: Mutex<BTreeMap<(PathBuf, String), bool>>,
     watcher: Mutex<Option<notify::RecommendedWatcher>>,
     jobs: Mutex<BTreeMap<String, Arc<AtomicBool>>>,
     preview: Preview,
@@ -41,6 +42,7 @@ impl Context {
             jobs: Mutex::default(),
             repository_write: Mutex::default(),
             remote_sync: Mutex::default(),
+            fetch_unavailable: Mutex::default(),
             watcher: Mutex::default(),
             preview: Preview::default(),
         })
@@ -232,6 +234,24 @@ enum RepoRequest {
     AutoFetch,
     Fetch,
     Pull,
+    MergeDiverged {
+        head: String,
+        tip: String,
+    },
+    ContinueMerge {
+        version: String,
+    },
+    AbortMerge {
+        version: String,
+    },
+    Conflict {
+        path: String,
+    },
+    ResolveConflict {
+        path: String,
+        version: String,
+        resolution: git::Resolution,
+    },
     Push,
     PushReviewed {
         sha: String,
@@ -485,6 +505,24 @@ fn repository(
     };
     let settings = process::lock(&ctx.settings)?.clone();
     let proxy = &settings.proxy;
+    let remote_key = (stored.root.clone(), profile.remote.clone());
+    let status = |fetched| {
+        let unavailable = process::lock(&ctx.fetch_unavailable)?
+            .get(&remote_key)
+            .copied()
+            .unwrap_or(false);
+        encode(repo.status_with_fetch_error(&profile, fetched, unavailable)?)
+    };
+    let fetch = || {
+        let result = repo.fetch(&profile, proxy);
+        let mut unavailable = process::lock(&ctx.fetch_unavailable)?;
+        if result.is_err() {
+            unavailable.insert(remote_key.clone(), true);
+        } else {
+            unavailable.remove(&remote_key);
+        }
+        result
+    };
     let sync_step = |stage, detail: &str| {
         send(environment::Progress {
             job: "git".into(),
@@ -496,7 +534,7 @@ fn repository(
     };
     match op {
         RepoRequest::Profile => encode(&profile),
-        RepoRequest::Status => encode(repo.status(&profile, stored.fetched.as_ref())?),
+        RepoRequest::Status => status(stored.fetched.as_ref()),
         RepoRequest::AutoFetch => {
             if !settings.auto_fetch || settings.active.as_deref() != Some(root) {
                 return Err(AppError::input("当前仓库未启用自动 Fetch"));
@@ -506,23 +544,37 @@ fn repository(
                 .try_lock()
                 .map_err(|_| AppError::new("busy", "仓库正在同步"))?;
             drop(ctx.writing()?);
-            let fetched = repo.fetch(&profile, proxy)?;
+            let fetched = fetch()?;
             ctx.record(root, |r| r.fetched = Some(fetched))?;
             Ok(Value::Null)
         }
         RepoRequest::Fetch
         | RepoRequest::Pull
+        | RepoRequest::MergeDiverged { .. }
         | RepoRequest::Push
         | RepoRequest::PushReviewed { .. } => {
             let _sync = process::lock(&ctx.remote_sync)?;
             let _write = ctx.writing()?;
+            if !matches!(op, RepoRequest::Fetch) {
+                repo.ready()?;
+            }
             sync_step("fetch", "正在获取远端状态");
-            let fetched = repo.fetch(&profile, proxy)?;
+            let fetched = fetch()?;
             ctx.record(root, |r| r.fetched = Some(fetched.clone()))?;
             match op {
                 RepoRequest::Pull => {
                     sync_step("pull", "正在执行快进拉取");
                     repo.fast_forward(&profile, &fetched)?;
+                }
+                RepoRequest::MergeDiverged { head, tip } => {
+                    sync_step("merge", "正在合并本地与远端提交");
+                    return match repo.merge_diverged(&profile, &fetched, &head, &tip) {
+                        Ok(()) => Ok(json!({ "outcome": "merged" })),
+                        Err(error) if error.code == "conflict" => {
+                            Ok(json!({ "outcome": "conflict" }))
+                        }
+                        Err(error) => Err(error),
+                    };
                 }
                 RepoRequest::Push | RepoRequest::PushReviewed { .. } => {
                     sync_step("push", "正在推送已提交内容");
@@ -544,7 +596,23 @@ fn repository(
                 }
                 _ => {}
             }
-            encode(repo.status(&profile, Some(&fetched))?)
+            status(Some(&fetched))
+        }
+        ref finish @ (RepoRequest::ContinueMerge { ref version }
+        | RepoRequest::AbortMerge { ref version }) => {
+            let _write = ctx.writing()?;
+            repo.finish_merge(version, matches!(finish, RepoRequest::AbortMerge { .. }))?;
+            Ok(Value::Null)
+        }
+        RepoRequest::Conflict { path } => encode(repo.conflict(&path)?),
+        RepoRequest::ResolveConflict {
+            path,
+            version,
+            resolution,
+        } => {
+            let _write = ctx.writing()?;
+            repo.resolve_conflict(&path, &version, resolution)?;
+            Ok(Value::Null)
         }
         RepoRequest::Review => {
             let _write = ctx.writing()?;
