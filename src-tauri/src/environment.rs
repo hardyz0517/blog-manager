@@ -30,7 +30,62 @@ pub struct Tool {
 #[derive(Serialize)]
 pub struct Auth {
     account: Option<String>,
+    identity: Option<CommitIdentity>,
     error: Option<String>,
+}
+
+#[derive(Serialize)]
+struct CommitIdentity {
+    name: String,
+    email: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct GitHubUser {
+    login: String,
+    id: Option<u64>,
+    name: Option<String>,
+    email: Option<String>,
+}
+
+impl GitHubUser {
+    fn into_auth(self) -> Result<Auth> {
+        let login = self.login;
+        if login.is_empty()
+            || login.len() > 39
+            || !login
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        {
+            return Err(AppError::new("auth", "无法解析登录账号"));
+        }
+
+        let name = self
+            .name
+            .as_deref()
+            .map(str::trim)
+            .filter(|name| !name.is_empty() && !name.chars().any(char::is_control))
+            .unwrap_or(&login)
+            .to_owned();
+        let email = self
+            .email
+            .as_deref()
+            .map(str::trim)
+            .filter(|email| {
+                email.contains('@') && !email.chars().any(|c| c.is_whitespace() || c.is_control())
+            })
+            .map(str::to_owned)
+            .or_else(|| {
+                self.id
+                    .filter(|id| *id > 0)
+                    .map(|id| format!("{id}+{login}@users.noreply.github.com"))
+            });
+        Ok(Auth {
+            account: Some(login),
+            identity: Some(CommitIdentity { name, email }),
+            error: None,
+        })
+    }
 }
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -144,28 +199,29 @@ pub fn gh(tools: &Path, cwd: &Path, proxy: &Proxy, args: &[&str]) -> Result<Outp
 }
 
 pub fn auth(tools: &Path, cwd: &Path, proxy: &Proxy) -> Auth {
-    // Auth status can include a masked credential. Only return a validated login or a generic diagnostic.
-    match gh(
+    let result = gh(
         tools,
         cwd,
         proxy,
-        &["api", "--hostname", "github.com", "user", "--jq", ".login"],
-    ) {
-        Ok(result) => {
-            let login = process::text(result.stdout);
-            let valid = !login.is_empty()
-                && login.len() <= 39
-                && login.chars().all(|c| c.is_ascii_alphanumeric() || c == '-');
-            Auth {
-                account: valid.then_some(login),
-                error: (!valid).then(|| "无法解析登录账号".into()),
-            }
-        }
-        Err(error) => Auth {
-            account: None,
-            error: Some(error.message),
-        },
-    }
+        &[
+            "api",
+            "--hostname",
+            "github.com",
+            "user",
+            "--jq",
+            "{login, id, name, email}",
+        ],
+    )
+    .and_then(|output| {
+        serde_json::from_slice::<GitHubUser>(&output.stdout)
+            .map_err(|_| AppError::new("auth", "无法解析登录账号"))?
+            .into_auth()
+    });
+    result.unwrap_or_else(|error| Auth {
+        account: None,
+        identity: None,
+        error: Some(error.message),
+    })
 }
 
 fn gh_hosts_file() -> Option<PathBuf> {
@@ -202,17 +258,31 @@ fn plaintext_credential() -> bool {
             .is_some()
 }
 
-fn device_code(line: &str) -> Option<&str> {
-    let (_, code) = line.split_once("First copy your one-time code:")?;
-    let code = code.trim();
-    let bytes = code.as_bytes();
+#[derive(Debug, PartialEq, Eq)]
+struct DeviceCode<'a> {
+    value: &'a str,
+    copied: bool,
+}
+
+fn device_code(line: &str) -> Option<DeviceCode<'_>> {
+    let line = line.trim();
+    let line = line.strip_prefix("! ").unwrap_or(line);
+    let (value, copied) = if let Some(code) = line.strip_prefix("First copy your one-time code:") {
+        (code.trim(), false)
+    } else {
+        let code = line
+            .strip_prefix("One-time code (")?
+            .strip_suffix(") copied to clipboard")?;
+        (code, true)
+    };
+    let bytes = value.as_bytes();
     (bytes.len() == 9
         && bytes[4] == b'-'
         && bytes[..4]
             .iter()
             .chain(&bytes[5..])
             .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit()))
-    .then_some(code)
+    .then_some(DeviceCode { value, copied })
 }
 
 fn device_auth_error(line: &str) -> Option<AppError> {
@@ -317,10 +387,14 @@ pub fn login(
                     code_received = true;
                     send(Progress {
                         job: "auth".into(),
-                        stage: "device",
+                        stage: if code.copied {
+                            "deviceCopied"
+                        } else {
+                            "device"
+                        },
                         received: 0,
                         total: None,
-                        detail: code.into(),
+                        detail: code.value.into(),
                     });
                 } else if let Some(error) = device_auth_error(&line) {
                     network_error = Some(error);
@@ -763,20 +837,29 @@ pub fn diagnostics(tools: &Path, cwd: &Path, proxy: &Proxy) -> serde_json::Value
             .map(|_| ())
         });
         let gh = scope.spawn(|| {
-            gh(
+            let result = gh(
                 tools,
                 cwd,
                 proxy,
                 &["api", "rate_limit", "--jq", ".rate.limit"],
-            )
-            .map(|_| ())
+            );
+            match result {
+                Err(error)
+                    if error
+                        .message
+                        .contains("To get started with GitHub CLI, please run:") =>
+                {
+                    json!({ "ok": true, "detail": "工具可用，尚未登录" })
+                }
+                result => report(result.map(|_| ())),
+            }
         });
         let download = scope.spawn(|| probe("https://api.github.com/"));
         let google = scope.spawn(|| probe("https://www.google.com/"));
         let github = scope.spawn(|| probe("https://github.com/"));
         json!({
             "git": report(git.join().unwrap()),
-            "gh": report(gh.join().unwrap()),
+            "gh": gh.join().unwrap(),
             "download": download.join().unwrap(),
             "google": google.join().unwrap(),
             "github": github.join().unwrap(),
@@ -802,13 +885,53 @@ pub fn github_slug(remote: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{device_auth_error, device_code};
+    use super::{device_auth_error, device_code, DeviceCode, GitHubUser};
+
+    #[test]
+    fn suggests_commit_identity_from_public_profile_or_github_defaults() {
+        let profile =
+            r#"{"login":"sample","id":42,"name":" 示例姓名 ","email":"public@example.invalid"}"#;
+        let auth = serde_json::from_str::<GitHubUser>(profile)
+            .unwrap()
+            .into_auth()
+            .unwrap();
+        assert_eq!(auth.account.as_deref(), Some("sample"));
+        let identity = auth.identity.unwrap();
+        assert_eq!(identity.name, "示例姓名");
+        assert_eq!(identity.email.as_deref(), Some("public@example.invalid"));
+
+        let profile = r#"{"login":"sample","id":42,"name":null,"email":null}"#;
+        let auth = serde_json::from_str::<GitHubUser>(profile)
+            .unwrap()
+            .into_auth()
+            .unwrap();
+        let identity = auth.identity.unwrap();
+        assert_eq!(identity.name, "sample");
+        assert_eq!(
+            identity.email.as_deref(),
+            Some("42+sample@users.noreply.github.com")
+        );
+    }
 
     #[test]
     fn reads_the_device_code_from_gh_without_forwarding_other_output() {
         assert_eq!(
             device_code("! First copy your one-time code: ABCD-1234\r"),
-            Some("ABCD-1234")
+            Some(DeviceCode {
+                value: "ABCD-1234",
+                copied: false
+            })
+        );
+        assert_eq!(
+            device_code("! One-time code (ABCD-1234) copied to clipboard\r"),
+            Some(DeviceCode {
+                value: "ABCD-1234",
+                copied: true
+            })
+        );
+        assert_eq!(
+            device_code("! One-time code (ABCD-1234) copied somewhere"),
+            None
         );
         assert_eq!(device_code("unexpected output: ABCD-1234"), None);
         assert_eq!(

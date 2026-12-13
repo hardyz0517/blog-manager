@@ -3,7 +3,7 @@ use serde::Serialize;
 use std::{
     ffi::{OsStr, OsString},
     path::{Path, PathBuf},
-    process::{Command, Output, Stdio},
+    process::{Child, Command, ExitStatus, Output, Stdio},
     sync::{Mutex, MutexGuard},
 };
 
@@ -106,6 +106,49 @@ pub fn hidden(command: &mut Command) -> &mut Command {
         command.creation_flags(0x08000000);
     }
     command
+}
+
+#[cfg(windows)]
+pub struct ProcessTree(windows_sys::Win32::Foundation::HANDLE);
+
+#[cfg(windows)]
+unsafe impl Send for ProcessTree {}
+
+#[cfg(windows)]
+impl ProcessTree {
+    pub fn assign(child: &Child) -> Result<Self> {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::System::JobObjects::*;
+        unsafe {
+            let handle = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+            if handle.is_null() {
+                return Err(std::io::Error::last_os_error().into());
+            }
+            let job = Self(handle);
+            let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+            limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            if SetInformationJobObject(
+                job.0,
+                JobObjectExtendedLimitInformation,
+                (&limits as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+                std::mem::size_of_val(&limits) as u32,
+            ) == 0
+                || AssignProcessToJobObject(job.0, child.as_raw_handle().cast()) == 0
+            {
+                return Err(std::io::Error::last_os_error().into());
+            }
+            Ok(job)
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for ProcessTree {
+    fn drop(&mut self) {
+        unsafe {
+            windows_sys::Win32::Foundation::CloseHandle(self.0);
+        }
+    }
 }
 
 pub fn proxy_url(proxy: &Proxy, network: &str) -> Result<Option<String>> {
@@ -303,10 +346,19 @@ pub fn output(command: &mut Command, label: &str) -> Result<Output> {
     if output.status.success() {
         return Ok(output);
     }
+    Err(failure(
+        label,
+        output.status,
+        &output.stderr,
+        &output.stdout,
+    ))
+}
+
+pub fn failure(label: &str, status: ExitStatus, stderr: &[u8], stdout: &[u8]) -> AppError {
     let text = redact(&format!(
         "{}\n{}",
-        String::from_utf8_lossy(&output.stderr),
-        String::from_utf8_lossy(&output.stdout)
+        String::from_utf8_lossy(stderr),
+        String::from_utf8_lossy(stdout)
     ));
     let code = if text.contains("Could not resolve")
         || text.contains("Failed to connect")
@@ -322,14 +374,14 @@ pub fn output(command: &mut Command, label: &str) -> Result<Output> {
         "process"
     };
     let excerpt = text.trim().chars().take(2600).collect::<String>();
-    Err(AppError::new(
+    AppError::new(
         code,
         if excerpt.is_empty() {
-            format!("{label} 失败（{}）", output.status)
+            format!("{label} 失败（{status}）")
         } else {
             format!("{label} 失败\n{excerpt}")
         },
-    ))
+    )
 }
 
 pub fn git<I, S>(tools: &Path, root: &Path, args: I, proxy: Option<&Proxy>) -> Result<Vec<u8>>

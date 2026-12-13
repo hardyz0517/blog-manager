@@ -56,7 +56,7 @@ export type ImportedImage = { path: string; publicUrl: string; markdown: string;
 
 export type Tool = { name: string; path: string | null; version: string | null; error: string | null }
 export type Progress = { job: string; stage: string; received: number; total: number | null; detail: string }
-export type Auth = { account: string | null; error: string | null }
+export type Auth = { account: string | null; identity: { name: string; email: string | null } | null; error: string | null }
 export type Diagnostics = Record<'git' | 'gh' | 'download' | 'google' | 'github', { ok: boolean; detail?: string }>
 export type Deployment = {
   sha: string; state: 'waiting' | 'running' | 'success' | 'failed' | 'unknown'

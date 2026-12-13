@@ -1,4 +1,5 @@
 use crate::{
+    clone,
     config::{self, Kind, Profile, Proxy, Repository, Settings, Theme},
     content, deployment, environment, git,
     preview::{self, Preview},
@@ -376,30 +377,25 @@ fn execute(ctx: &Context, request: Request, app: &AppHandle) -> Result<Value> {
         })?),
         Request::Clone { remote, path } => {
             let _write = ctx.writing()?;
-            git::check_remote(&remote)?;
-            if !path.is_absolute() {
-                return Err(AppError::input("请选择克隆保存位置"));
-            }
-            if path.exists() && (!path.is_dir() || path.read_dir()?.next().is_some()) {
-                return Err(AppError::input("克隆目标必须为空目录"));
-            }
             if ctx.preview.busy()? {
                 return Err(AppError::new("busy", "克隆前请先停止预览或依赖安装"));
             }
-            let parent = path
-                .parent()
-                .filter(|p| p.is_dir())
-                .ok_or_else(|| AppError::input("克隆目标的父目录不存在"))?;
-            let name = path
-                .file_name()
-                .and_then(|p| p.to_str())
-                .ok_or_else(|| AppError::input("无效的目标文件夹名称"))?;
-            config::file_component(name)?;
-            process::git(
+            let job = ctx.reserve(clone::JOB)?;
+            clone::run(
                 &ctx.tools,
-                parent,
-                ["clone", "--no-recurse-submodules", "--", &remote, name],
-                Some(&proxy()?),
+                &remote,
+                &path,
+                &proxy()?,
+                &job.cancel,
+                send,
+                || {
+                    let mut jobs = process::lock(&ctx.jobs)?;
+                    if job.cancel.load(Ordering::Relaxed) {
+                        return Err(clone::cancelled());
+                    }
+                    jobs.remove(clone::JOB);
+                    Ok(())
+                },
             )?;
             encode(ctx.bind(&path)?)
         }

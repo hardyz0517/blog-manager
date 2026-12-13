@@ -1,7 +1,7 @@
 use crate::{
     config::{self, Profile, Proxy},
     environment,
-    process::{self, AppError, Result},
+    process::{self, AppError, ProcessTree, Result},
 };
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -318,7 +318,7 @@ impl Preview {
             .stderr(Stdio::from(writer))
             .spawn()?;
         drop(command);
-        let job = match Job::assign(&child) {
+        let job = match ProcessTree::assign(&child) {
             Ok(job) => job,
             Err(error) => {
                 let _ = child.kill();
@@ -356,7 +356,7 @@ fn select_port(preferred: u16) -> Result<u16> {
 
 fn run_child(
     mut child: Child,
-    job: Job,
+    job: ProcessTree,
     reader: os_pipe::PipeReader,
     port: Option<u16>,
     project: Project,
@@ -442,47 +442,6 @@ fn run_child(
         state.phase = final_phase;
         state.detail = final_detail;
         state.url = None;
-    }
-}
-
-#[cfg(windows)]
-struct Job(windows_sys::Win32::Foundation::HANDLE);
-#[cfg(windows)]
-unsafe impl Send for Job {}
-
-#[cfg(windows)]
-impl Job {
-    fn assign(child: &Child) -> Result<Self> {
-        use std::os::windows::io::AsRawHandle;
-        use windows_sys::Win32::System::JobObjects::*;
-        unsafe {
-            let handle = CreateJobObjectW(std::ptr::null(), std::ptr::null());
-            if handle.is_null() {
-                return Err(std::io::Error::last_os_error().into());
-            }
-            let job = Self(handle);
-            let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
-            limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-            if SetInformationJobObject(
-                job.0,
-                JobObjectExtendedLimitInformation,
-                (&limits as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
-                std::mem::size_of_val(&limits) as u32,
-            ) == 0
-                || AssignProcessToJobObject(job.0, child.as_raw_handle().cast()) == 0
-            {
-                return Err(std::io::Error::last_os_error().into());
-            }
-            Ok(job)
-        }
-    }
-}
-#[cfg(windows)]
-impl Drop for Job {
-    fn drop(&mut self) {
-        unsafe {
-            windows_sys::Win32::Foundation::CloseHandle(self.0);
-        }
     }
 }
 

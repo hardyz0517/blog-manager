@@ -13,7 +13,7 @@ import { ActionMenu } from '../components/ui/Menu'
 import { ConfirmDialog } from '../components/ui/ConfirmDialog'
 import { installableTools } from '../features/tools/useToolDownloads'
 import { useAction, useLoad } from '../hooks/useAsync'
-import { baseName, displayPath, errorText, repository, request, type Auth, type Diagnostics, type Identity, type Proxy, type Settings, type Theme, type Tool } from '../services/api'
+import { baseName, displayPath, errorText, onProgress, repository, request, type Auth, type Diagnostics, type Identity, type Progress, type Proxy, type Settings, type Theme, type Tool } from '../services/api'
 
 const themes = [{ id: 'light', label: '浅色' }, { id: 'dark', label: '深色' }, { id: 'system', label: '跟随系统' }] as const
 const projectUrl = 'https://github.com/hardyz0517/blog-manager'
@@ -121,27 +121,96 @@ function RepositorySettings() {
 function CloneDialog({ onClose }: { onClose: () => void }) {
   const { saveSettings, go } = useApp()
   const local = useAction()
+  const attempt = useRef<{ ready: boolean; cancel: boolean; cancellation?: Promise<void> } | null>(null)
+  const [progress, setProgress] = useState<Progress>()
+  const [cancelling, setCancelling] = useState(false)
+  const [cancelled, setCancelled] = useState(false)
+  const [cancelError, setCancelError] = useState<string>()
   const [remote, setRemote] = useState('')
   const [folder, setFolder] = useState('')
   const [name, setName] = useState('')
   const destination = `${folder.replace(/[\\/]+$/, '')}\\${name.trim() || baseName(remote.trim()).replace(/\.git$/, '')}`
-  return <Modal title="克隆博客仓库" description="在所选位置创建 Git 工作副本。" onClose={() => { if (!local.pending) onClose() }}>
+
+  function cancelClone() {
+    const current = attempt.current
+    if (!current || current.cancel) return
+    current.cancel = true
+    setCancelling(true)
+    if (current.ready) sendCancellation(current)
+  }
+
+  function sendCancellation(current: NonNullable<typeof attempt.current>) {
+    setCancelError(undefined)
+    current.cancellation = request<void>('cancel', { job: 'clone' }).catch(error => {
+      current.cancel = false
+      setCancelling(false)
+      setCancelError(errorText(error))
+    })
+  }
+
+  async function clone() {
+    await local.run('克隆仓库', async () => {
+      const current: NonNullable<typeof attempt.current> = { ready: false, cancel: false }
+      attempt.current = current
+      setProgress(undefined)
+      setCancelled(false)
+      setCancelError(undefined)
+      try {
+        const unlisten = await onProgress(update => {
+          if (update.job !== 'clone' || attempt.current !== current) return
+          setProgress(update)
+          if (!current.ready) {
+            current.ready = true
+            if (current.cancel) sendCancellation(current)
+          }
+        })
+        try {
+          if (current.cancel) {
+            setCancelled(true)
+            return
+          }
+          const result = await request<Settings>('clone', { remote: remote.trim(), path: destination })
+          saveSettings(result)
+          onClose()
+          go({ page: 'workspace' })
+        } finally {
+          unlisten()
+        }
+      } catch (error) {
+        if (typeof error === 'object' && error && 'code' in error && error.code === 'cancelled') {
+          setCancelled(true)
+        } else {
+          throw error
+        }
+      } finally {
+        await current.cancellation
+        attempt.current = null
+        setCancelling(false)
+      }
+    })
+  }
+
+  return <Modal title="克隆博客仓库" description="在所选位置创建 Git 工作副本。" dismissible={!local.pending} onClose={onClose}>
     <form className="form-stack" onSubmit={event => {
       event.preventDefault()
-      void local.run('正在克隆仓库…', async () => {
-        const result = await request<Settings>('clone', { remote: remote.trim(), path: destination })
-        saveSettings(result); onClose(); go({ page: 'workspace' })
-      })
+      void clone()
     }}>
-      <Field label="HTTPS 仓库地址"><input autoFocus type="url" required placeholder="https://github.com/owner/repository" value={remote} onChange={event => setRemote(event.target.value)} /></Field>
-      <Field label="保存位置"><div className="actions"><input value={folder} onChange={event => setFolder(event.target.value)} required />
-        <Button onClick={async () => {
+      <Field label="HTTPS 仓库地址"><input autoFocus type="url" required placeholder="https://github.com/owner/repository" value={remote} disabled={!!local.pending} onChange={event => setRemote(event.target.value)} /></Field>
+      <Field label="保存位置"><div className="actions"><input value={folder} onChange={event => setFolder(event.target.value)} disabled={!!local.pending} required />
+        <Button disabled={!!local.pending} onClick={async () => {
           const selected = await open({ directory: true })
-          if (typeof selected === 'string') setFolder(selected)
+          if (typeof selected === 'string' && !attempt.current) setFolder(selected)
         }}><FolderOpen size={15} />选择</Button></div></Field>
-      <Field label="目录名（可选）" detail={folder && remote ? destination : undefined}><input value={name} onChange={event => setName(event.target.value)} /></Field>
-      <Message>{local.error}</Message>{local.pending && <Pending label={local.pending} />}
-      <footer className="modal-actions"><Button disabled={!!local.pending} onClick={onClose}>取消</Button>
+      <Field label="目录名（可选）" detail={folder && remote ? destination : undefined}><input value={name} disabled={!!local.pending} onChange={event => setName(event.target.value)} /></Field>
+      <Message>{local.error || cancelError}</Message>
+      {cancelled && <Message tone="notice">已取消克隆</Message>}
+      {local.pending && <div className="clone-progress">
+        <small role="status">{cancelling ? '正在取消克隆…' : progress?.detail ?? '正在准备克隆…'}</small>
+        <progress aria-label="当前克隆阶段进度" max={progress?.total ?? undefined}
+          value={cancelling || progress?.total == null ? undefined : progress.received} />
+      </div>}
+      <footer className="modal-actions"><Button disabled={cancelling || (!!local.pending && progress?.stage === 'binding')}
+        onClick={local.pending ? cancelClone : onClose}>{local.pending ? '取消克隆' : '取消'}</Button>
         <Button variant="primary" type="submit" disabled={!!local.pending || !folder || !remote}>克隆并绑定</Button></footer>
     </form>
   </Modal>
@@ -260,7 +329,7 @@ function NetworkSettings() {
       const result = diagnosis[name]
       return <div key={name}>
         <strong>{label}</strong>
-        <span className={result.ok ? 'text-success' : 'text-error'}>{result.ok ? '连接成功' : result.detail}</span>
+        <span className={result.ok ? 'text-success' : 'text-error'}>{result.detail ?? '连接成功'}</span>
       </div>
     })}</div>}
     <Message>{local.error}</Message><Message tone="notice">{local.notice}</Message>
@@ -312,7 +381,7 @@ function AccountSettings() {
   const identity = useLoad(repo?.root ?? null, () => repository<Identity>(repo!.root, 'identity'))
   const [logout, confirmLogout] = useState(false)
   const authorizing = local.pending === 'GitHub 设备授权'
-  const deviceCode = authorizing ? events.progress.auth?.detail : undefined
+  const device = authorizing ? events.progress.auth : undefined
   const deviceUrl = 'https://github.com/login/device'
 
   function openDevicePage() {
@@ -339,18 +408,21 @@ function AccountSettings() {
               <Button disabled={!!local.pending || auth.loading} onClick={() => void login()}>浏览器授权</Button></div>}
       </div>
       {(authorizing || (!auth.data?.account && local.error)) && <div className="device-code">
-        {deviceCode ? <><span>在 GitHub 设备授权页输入</span><strong>{deviceCode}</strong></> : <code>{deviceUrl}</code>}
+        {device ? <><span>设备码</span><strong>{device.detail}</strong></> : <code>{deviceUrl}</code>}
         <Button disabled={!!browser.pending} onClick={() => void openDevicePage()}>打开授权页<ArrowUpRight size={14} /></Button>
       </div>}
+      {device && <p className="muted" role="status">{device.stage === 'deviceCopied'
+        ? '设备码已复制到剪贴板。在 GitHub 授权页按 Ctrl+V 粘贴，或手动输入上方的码。'
+        : '请在 GitHub 授权页输入上方的设备码。'}</p>}
       {browser.error && !auth.data?.account && <Message tone="notice">Windows 无法打开默认浏览器。请在浏览器中手动访问 {deviceUrl}。</Message>}
-      {local.pending && <Pending label={authorizing ? deviceCode ? '正在等待浏览器授权…' : '正在向 GitHub 获取设备码…' : local.pending} />}
+      {local.pending && <Pending label={authorizing ? device ? '正在等待浏览器授权…' : '正在向 GitHub 获取设备码…' : local.pending} />}
       {(auth.error || auth.data?.error) && !auth.loading && !authorizing && <Collapsible.Root className="diagnostic-detail">
         <Collapsible.Trigger className="disclosure-trigger"><ChevronRight size={14} />查看登录诊断</Collapsible.Trigger>
         <Collapsible.Content className="disclosure-content"><pre>{auth.error || auth.data?.error}</pre></Collapsible.Content>
       </Collapsible.Root>}
       <Message>{local.error}</Message><Message tone="notice">{local.notice}</Message>
       {identity.error && <Message>{identity.error}</Message>}
-      {repo && identity.data && <CommitIdentity key={repo.root} root={repo.root} data={identity.data} />}
+      {repo && identity.data && <CommitIdentity key={repo.root} root={repo.root} data={identity.data} suggestion={auth.data?.identity} />}
     </div>
     {logout && <ConfirmDialog title="清理 GitHub CLI 凭据" description="退出当前 GitHub CLI 账号会影响使用同一账号的本机终端和 Git 客户端。"
       confirm="退出当前账号" onClose={() => confirmLogout(false)} onConfirm={async () => {
@@ -361,10 +433,14 @@ function AccountSettings() {
   </section>
 }
 
-function CommitIdentity({ root, data }: { root: string; data: Identity }) {
-  const [value, setValue] = useState(data)
+function CommitIdentity({ root, data, suggestion }: { root: string; data: Identity; suggestion?: Auth['identity'] }) {
+  const [edits, setEdits] = useState<Partial<Identity>>({})
   const [saved, setSaved] = useState(data)
   const local = useAction()
+  const value = {
+    name: edits.name ?? (saved.name.trim() ? saved.name : suggestion?.name ?? ''),
+    email: edits.email ?? (saved.email.trim() ? saved.email : suggestion?.email ?? ''),
+  }
   const dirty = value.name !== saved.name || value.email !== saved.email
   return <form className="form-stack settings-form" onSubmit={event => {
     event.preventDefault()
@@ -373,8 +449,8 @@ function CommitIdentity({ root, data }: { root: string; data: Identity }) {
       setSaved(value)
     }, '已保存到当前仓库')
   }}>
-    <div className="form-grid"><Field label="提交者姓名"><input required value={value.name} onChange={event => setValue({ ...value, name: event.target.value })} /></Field>
-      <Field label="提交者邮箱"><input required type="email" value={value.email} onChange={event => setValue({ ...value, email: event.target.value })} /></Field></div>
+    <div className="form-grid"><Field label="提交者姓名"><input required value={value.name} onChange={event => setEdits({ ...edits, name: event.target.value })} /></Field>
+      <Field label="提交者邮箱"><input required type="email" value={value.email} onChange={event => setEdits({ ...edits, email: event.target.value })} /></Field></div>
     <div><Button type="submit" disabled={!dirty || !!local.pending}><Save size={15} />保存提交者</Button></div>
     <Message>{local.error}</Message><Message tone="notice">{local.notice}</Message>
   </form>
