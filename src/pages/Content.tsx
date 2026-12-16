@@ -1,5 +1,5 @@
 import * as Collapsible from '@radix-ui/react-collapsible'
-import { ChevronRight, Copy, FilePenLine, FilePlus, FileText, Folder, FolderOpen, FolderPlus, Images, ListTree, Plus, Search, Trash2 } from 'lucide-react'
+import { ChevronRight, Copy, FilePenLine, FilePlus, FileText, Folder, FolderOpen, FolderPlus, Images, ListTree, Plus, Search, Sigma, Trash2 } from 'lucide-react'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { useApp } from '../app/context'
 import { Button, Empty, Field, IconButton, Message, Modal, Segments, Skeleton, Split } from '../components/ui'
@@ -7,6 +7,7 @@ import { ConfirmDialog } from '../components/ui/ConfirmDialog'
 import { ScrollArea } from '../components/ui/ScrollArea'
 import { ActionMenu, ContextActionMenu, type MenuItem } from '../components/ui/Menu'
 import { CreateContent } from '../features/content/CreateContent'
+import { ArticleFormulasDialog } from '../features/content/ArticleFormulasDialog'
 import { ArticleImagesDialog } from '../features/content/ArticleImagesDialog'
 import { MetadataDialog } from '../features/content/MetadataDialog'
 import { filterEntries } from '../features/content/metadata'
@@ -44,6 +45,7 @@ function Library({ root, kind, initialFile }: { root: string; kind: Kind; initia
   const [removing, setRemoving] = useState<Removal>()
   const [editing, setEditing] = useState<string>()
   const [managingImages, setManagingImages] = useState<string>()
+  const [formattingFormulas, setFormattingFormulas] = useState<string>()
   const catalog = useLoad(`${root}:${kind}`, () => repository<Catalog>(root, 'catalog', { kind }), revision)
   const base = catalog.data?.directory ?? profile?.[kind].directory ?? kind
   const directories = catalog.data?.directories
@@ -115,6 +117,10 @@ function Library({ root, kind, initialFile }: { root: string; kind: Kind; initia
           setSelectedFile(path)
           setManagingImages(path)
         } },
+        { label: '整理公式格式', icon: <Sigma size={15} />, onSelect: () => {
+          setSelectedFile(path)
+          setFormattingFormulas(path)
+        } },
       ] : []),
       { label: '编辑元数据', icon: <ListTree size={15} />, separatorBefore: isMoments, onSelect: () => setEditing(path) },
       { label: '删除文件', icon: <Trash2 size={15} />, separatorBefore: true, destructive: true, disabled: !!action.pending,
@@ -184,6 +190,8 @@ function Library({ root, kind, initialFile }: { root: string; kind: Kind; initia
     {entry && <MetadataDialog key={entry.path} entry={entry} kind={kind} onClose={() => setEditing(undefined)} onRemoved={() => clearFileSelection(entry.path)} />}
     {managingImages && kind !== 'moments' && <ArticleImagesDialog key={managingImages} root={root} kind={kind}
       path={managingImages} onClose={() => setManagingImages(undefined)} />}
+    {formattingFormulas && kind !== 'moments' && <ArticleFormulasDialog key={formattingFormulas} root={root} kind={kind}
+      path={formattingFormulas} onClose={() => setFormattingFormulas(undefined)} />}
   </div>
 }
 

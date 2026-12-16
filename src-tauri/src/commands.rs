@@ -1,5 +1,5 @@
 use crate::{
-    article_images, clone,
+    article_formulas, article_images, clone,
     config::{self, Kind, Profile, Proxy, Repository, Settings, Theme},
     content, deployment, environment, git,
     preview::{self, Preview},
@@ -343,6 +343,16 @@ enum RepoRequest {
     },
     CloseArticleImages {
         session: String,
+    },
+    ReadArticleFormulas {
+        kind: Kind,
+        path: String,
+    },
+    ApplyArticleFormulas {
+        kind: Kind,
+        path: String,
+        revision: String,
+        edits: Vec<article_formulas::Edit>,
     },
     ImportImage {
         kind: Kind,
@@ -777,6 +787,13 @@ fn repository(
                 *current = None;
             }
             Ok(Value::Null)
+        }
+        RepoRequest::ReadArticleFormulas { kind, path } => {
+            encode(article_formulas::read(root, &profile, kind, &path)?)
+        }
+        RepoRequest::ApplyArticleFormulas { kind, path, revision, edits } => {
+            let _write = ctx.writing()?;
+            encode(article_formulas::apply(root, &profile, kind, &path, &revision, &edits)?)
         }
         RepoRequest::ImportImage { kind, source } => {
             let _write = ctx.writing()?;
