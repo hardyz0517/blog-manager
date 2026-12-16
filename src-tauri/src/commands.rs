@@ -1,5 +1,5 @@
 use crate::{
-    clone,
+    article_images, clone,
     config::{self, Kind, Profile, Proxy, Repository, Settings, Theme},
     content, deployment, environment, git,
     preview::{self, Preview},
@@ -26,6 +26,7 @@ struct Context {
     tools: PathBuf,
     settings: Mutex<Settings>,
     repository_write: Mutex<()>,
+    article_images: Mutex<Option<article_images::Session>>,
     remote_sync: Mutex<()>,
     fetch_unavailable: Mutex<BTreeMap<(PathBuf, String), bool>>,
     watcher: Mutex<Option<notify::RecommendedWatcher>>,
@@ -42,6 +43,7 @@ impl Context {
             tools,
             jobs: Mutex::default(),
             repository_write: Mutex::default(),
+            article_images: Mutex::default(),
             remote_sync: Mutex::default(),
             fetch_unavailable: Mutex::default(),
             watcher: Mutex::default(),
@@ -285,8 +287,18 @@ enum RepoRequest {
     Catalog {
         kind: Kind,
     },
+    PreviewDocumentPath {
+        kind: Kind,
+        category: String,
+        title: String,
+        stem: String,
+    },
     Create {
         input: content::NewContent,
+    },
+    CreateMoment {
+        body: String,
+        photos: Vec<content::MomentPhoto>,
     },
     CreateCategory {
         kind: Kind,
@@ -310,6 +322,27 @@ enum RepoRequest {
     RemoveDirectory {
         kind: Kind,
         path: String,
+    },
+    ReadArticleImages {
+        kind: Kind,
+        path: String,
+    },
+    ScanArticleImages {
+        kind: Kind,
+        path: String,
+        revision: String,
+        references: Vec<article_images::Reference>,
+    },
+    PreviewArticleImages {
+        session: String,
+        downloads: Vec<usize>,
+    },
+    ApplyArticleImages {
+        session: String,
+        preview: String,
+    },
+    CloseArticleImages {
+        session: String,
     },
     ImportImage {
         kind: Kind,
@@ -339,6 +372,15 @@ async fn api(request: Request, state: State<'_, Arc<Context>>, app: AppHandle) -
     tauri::async_runtime::spawn_blocking(move || execute(&ctx, request, &app))
         .await
         .map_err(|error| AppError::new("worker", error.to_string()))?
+}
+
+#[tauri::command]
+async fn moment_photo_preview(source: PathBuf) -> Result<tauri::ipc::Response> {
+    tauri::async_runtime::spawn_blocking(move || {
+        content::moment_photo_preview(&source).map(tauri::ipc::Response::new)
+    })
+    .await
+    .map_err(|error| AppError::new("worker", error.to_string()))?
 }
 
 fn execute(ctx: &Context, request: Request, app: &AppHandle) -> Result<Value> {
@@ -658,6 +700,14 @@ fn repository(
             kind,
             stored.categories.get(kind.label()).cloned(),
         )?),
+        RepoRequest::PreviewDocumentPath {
+            kind,
+            category,
+            title,
+            stem,
+        } => encode(content::preview_document_path(
+            root, &profile, kind, &category, &title, &stem,
+        )?),
         RepoRequest::Create { input } => {
             let _write = ctx.writing()?;
             let name = content::create(root, &profile, &input)?;
@@ -666,6 +716,10 @@ fn repository(
                     .insert(input.kind.label().into(), input.category.clone());
             })?;
             encode(name)
+        }
+        RepoRequest::CreateMoment { body, photos } => {
+            let _write = ctx.writing()?;
+            encode(content::create_moment(root, &profile, &body, &photos)?)
         }
         RepoRequest::CreateCategory { kind, name } => {
             let _write = ctx.writing()?;
@@ -692,6 +746,38 @@ fn repository(
             content::remove_directory(root, &profile, kind, &path)?;
             Ok(Value::Null)
         }
+        RepoRequest::ReadArticleImages { kind, path } => {
+            encode(article_images::read(root, &profile, kind, &path)?)
+        }
+        RepoRequest::ScanArticleImages { kind, path, revision, references } => {
+            let mut current = process::lock(&ctx.article_images)?;
+            let session = article_images::Session::scan(root, &profile, kind, path, &revision, references)?;
+            let scan = encode(session.summary())?;
+            *current = Some(session);
+            Ok(scan)
+        }
+        RepoRequest::PreviewArticleImages { session, downloads } => {
+            let mut current = process::lock(&ctx.article_images)?;
+            let current = current.as_mut().filter(|state| state.matches(root, &session))
+                .ok_or_else(|| AppError::input("请重新扫描当前文章"))?;
+            encode(current.prepare(&profile, downloads)?)
+        }
+        RepoRequest::ApplyArticleImages { session, preview } => {
+            let mut current = process::lock(&ctx.article_images)?;
+            let _write = ctx.writing()?;
+            let active = current.as_mut().filter(|state| state.matches(root, &session))
+                .ok_or_else(|| AppError::input("请重新扫描当前文章"))?;
+            let result = active.apply(&profile, &preview)?;
+            *current = None;
+            encode(result)
+        }
+        RepoRequest::CloseArticleImages { session } => {
+            let mut current = process::lock(&ctx.article_images)?;
+            if current.as_ref().is_some_and(|state| state.matches(root, &session)) {
+                *current = None;
+            }
+            Ok(Value::Null)
+        }
         RepoRequest::ImportImage { kind, source } => {
             let _write = ctx.writing()?;
             encode(content::import_image(root, &profile, kind, &source)?)
@@ -710,10 +796,18 @@ fn repository(
             } else {
                 PathBuf::from(&settings.editor)
             };
-            check_editor(&editor)?;
-            process::command(&editor, root)
-                .arg(config::display(&target))
-                .spawn()?;
+            check_editor(&editor).map_err(|_| {
+                AppError::new(
+                    "editor",
+                    "外部编辑器路径无效。请在「设置 → 常规 → 外部编辑器」中重新选择",
+                )
+            })?;
+            editor_command(&editor, root, &target).spawn().map_err(|err| {
+                AppError::new(
+                    "editor_launch",
+                    format!("无法启动外部编辑器。{}", AppError::from(err)),
+                )
+            })?;
             Ok(Value::Null)
         }
         RepoRequest::Reveal { path } => {
@@ -792,6 +886,20 @@ fn check_editor(path: &Path) -> Result<()> {
     Ok(())
 }
 
+fn editor_command(editor: &Path, root: &Path, target: &Path) -> std::process::Command {
+    let mut command = process::command(editor, root);
+    if target.is_file()
+        && editor.file_name().is_some_and(|name| {
+            name.eq_ignore_ascii_case("Code.exe") || name.eq_ignore_ascii_case("Code - Insiders.exe")
+        })
+    {
+        // Markdown previews can load repository assets when the file belongs to the workspace.
+        command.arg(config::display(root));
+    }
+    command.arg(config::display(target));
+    command
+}
+
 fn vscode() -> Result<PathBuf> {
     let paths = std::env::var_os("PATH").unwrap_or_default();
     for path in std::env::split_paths(&paths).filter(|p| p.is_absolute()) {
@@ -819,7 +927,7 @@ fn vscode() -> Result<PathBuf> {
     }
     Err(AppError::new(
         "editor",
-        "未找到 VS Code。请在设置中选择编辑器",
+        "未找到可用的外部编辑器。请在「设置 → 常规 → 外部编辑器」中选择",
     ))
 }
 
@@ -846,7 +954,7 @@ pub fn run() {
             app.manage(Arc::new(Context::new(data, tools)?));
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![api])
+        .invoke_handler(tauri::generate_handler![api, moment_photo_preview])
         .build(tauri::generate_context!())
         .expect("BlogManager failed to initialize");
     app.run(|app, event| {
@@ -864,6 +972,26 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn vscode_opens_an_article_in_the_repository_workspace() {
+        let repo = tempfile::tempdir().unwrap();
+        let root = repo.path();
+        let article = root.join("article.md");
+        fs::write(&article, "# Example").unwrap();
+        let root_arg = config::display(root);
+        let article_arg = config::display(&article);
+        let root_arg = std::ffi::OsStr::new(&root_arg);
+        let article_arg = std::ffi::OsStr::new(&article_arg);
+        for editor in ["Code.exe", "Code - Insiders.exe"] {
+            let command = editor_command(Path::new(editor), root, &article);
+            assert_eq!(command.get_args().collect::<Vec<_>>(), [root_arg, article_arg]);
+        }
+        let command = editor_command(Path::new("editor.exe"), root, &article);
+        assert_eq!(command.get_args().collect::<Vec<_>>(), [article_arg]);
+        let command = editor_command(Path::new("Code.exe"), root, root);
+        assert_eq!(command.get_args().collect::<Vec<_>>(), [root_arg]);
+    }
 
     #[test]
     fn partial_preferences_persist_without_overwriting_other_fields() {

@@ -8,7 +8,7 @@ BlogManager 是静态博客的本地工作台，围绕准备、写作、检查�
 | --- | --- |
 | Blog | `blog/{algorithms,life,solutions,travel}`，使用 `templates/blog-post.mdx`。标题、描述、日期、作者、受控标签和摘要截断。 |
 | Docs | `docs/{contest,note,project}`，Markdown 或 MDX，真实目录生成侧栏。`_problems` 是内部片段。 |
-| Moments | `moments/YYYY-MM-DD[-N].md`。日期必填，标题、地点、图片和链接可选。 |
+| Moments | `moments/YYYY-MM-DD-HH-mm-ss[-N].md`。日期必填，标题、地点、图片和链接可选。 |
 | 作者 | 当前没有 `blog/authors.yml`。`src/presets/profileAuthors.ts` 从 `src/data/profile.ts` 生成作者表，键为 `author`。 |
 | 图片 | Blog 和 Docs 使用 `/img/blog/`，动态使用 `/img/moments/<年份>/` 和 Front Matter 的 `images`。 |
 | 预览 | `npm ci`、`npm start`。CI 和维护指南使用 Node.js 24，包声明至少 20。 |

@@ -128,12 +128,12 @@ impl Default for Profile {
             blog: Section {
                 directory: "blog".into(),
                 template: Some("templates/blog-post.mdx".into()),
-                extension: "mdx".into(),
                 assets: "static/img/blog".into(),
+                ..Section::default()
             },
             docs: Section {
                 directory: "docs".into(),
-                assets: "static/img/blog".into(),
+                assets: "static/img/docs".into(),
                 ..Section::default()
             },
             moments: Section {
@@ -246,6 +246,14 @@ pub fn write_settings(path: &Path, settings: &Settings) -> Result<()> {
 }
 
 pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
+    atomic_write_checked(path, bytes, || Ok(()))
+}
+
+pub fn atomic_write_checked(
+    path: &Path,
+    bytes: &[u8],
+    check: impl FnOnce() -> Result<()>,
+) -> Result<()> {
     use std::io::Write;
     let parent = path
         .parent()
@@ -253,18 +261,19 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
     let mut file = tempfile::NamedTempFile::new_in(parent)?;
     file.write_all(bytes)?;
     file.as_file().sync_all()?;
+    check()?;
     file.persist(path).map_err(|e| e.error)?;
     Ok(())
 }
 
-pub fn file_component(value: &str) -> Result<()> {
+pub(crate) fn reserved_device_name(value: &str) -> bool {
     let device = value
         .split('.')
         .next()
         .unwrap_or("")
         .trim_end()
         .to_ascii_uppercase();
-    let reserved = matches!(
+    matches!(
         device.as_str(),
         "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
     ) || ["COM", "LPT"].iter().any(|p| {
@@ -274,15 +283,20 @@ pub fn file_component(value: &str) -> Result<()> {
                 "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
             )
         })
-    });
+    })
+}
+
+pub(crate) fn invalid_filename_character(c: char) -> bool {
+    c.is_control() || "<>:\"/\\|?*".contains(c)
+}
+
+pub fn file_component(value: &str) -> Result<()> {
     if value.is_empty()
         || value.ends_with(['.', ' '])
         || value.eq_ignore_ascii_case(".git")
-        || reserved
+        || reserved_device_name(value)
         || value.encode_utf16().count() > 240
-        || value
-            .chars()
-            .any(|c| c.is_control() || "<>:\"/\\|?*".contains(c))
+        || value.chars().any(invalid_filename_character)
     {
         return Err(AppError::input(format!(
             "无效的 Windows 文件或目录名 {value:?}"

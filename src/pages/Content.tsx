@@ -1,85 +1,123 @@
 import * as Collapsible from '@radix-ui/react-collapsible'
-import { ChevronRight, Copy, FileImage, FilePenLine, FilePlus2, FileText, Folder, FolderOpen, FolderPlus, Plus, Search, Trash2 } from 'lucide-react'
-import { useMemo, useState } from 'react'
+import { ChevronRight, Copy, FilePenLine, FilePlus, FileText, Folder, FolderOpen, FolderPlus, Images, ListTree, Plus, Search, Trash2 } from 'lucide-react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { useApp } from '../app/context'
 import { Button, Empty, Field, IconButton, Message, Modal, Segments, Skeleton, Split } from '../components/ui'
 import { ConfirmDialog } from '../components/ui/ConfirmDialog'
 import { ScrollArea } from '../components/ui/ScrollArea'
 import { ActionMenu, ContextActionMenu, type MenuItem } from '../components/ui/Menu'
 import { CreateContent } from '../features/content/CreateContent'
-import { ImagesDialog } from '../features/content/ImagesDialog'
+import { ArticleImagesDialog } from '../features/content/ArticleImagesDialog'
 import { MetadataDialog } from '../features/content/MetadataDialog'
 import { filterEntries } from '../features/content/metadata'
 import { useAction, useLoad } from '../hooks/useAsync'
-import { baseName, displayPath, kindLabel, repository, when, type Catalog, type Kind } from '../services/api'
+import { baseName, displayPath, repository, when, type Catalog, type Kind } from '../services/api'
 
 const tabs = [{ id: 'blog', label: 'Blog' }, { id: 'docs', label: 'Docs' }, { id: 'moments', label: 'Moments' }] as const
 type Removal = { type: 'file'; path: string; revision: string } | { type: 'directory'; path: string }
 
 function parentPath(path: string) { return path.substring(0, path.lastIndexOf('/')) }
 
+function expandPath(path: string, current: Record<string, boolean> = {}) {
+  const expanded = { ...current }
+  for (let ancestor = path; ancestor; ancestor = parentPath(ancestor)) expanded[ancestor] = true
+  return expanded
+}
+
 export function Content() {
   const { repo, location } = useApp()
   const kind = location.kind ?? 'blog'
   if (!repo) return null
-  return <Library key={`${repo.root}:${kind}`} root={repo.root} kind={kind} />
+  return <Library key={`${repo.root}:${kind}:${location.path ?? ''}`} root={repo.root} kind={kind} initialFile={location.path} />
 }
 
-function Library({ root, kind }: { root: string; kind: Kind }) {
-  const { location, go, create, profile, revision, reload, action } = useApp()
+function Library({ root, kind, initialFile }: { root: string; kind: Kind; initialFile?: string }) {
+  const { go, create, profile, revision, reload, action } = useApp()
+  const isMoments = kind === 'moments'
   const [search, setSearch] = useState('')
-  const [directory, setDirectory] = useState('')
-  const [openDirectories, setOpenDirectories] = useState<Record<string, boolean>>({})
-  const [images, setImages] = useState(false)
+  const [directory, setDirectory] = useState(() => initialFile ? parentPath(initialFile) : '')
+  const [selectedFile, setSelectedFile] = useState(initialFile)
+  const [openDirectories, setOpenDirectories] = useState(() => expandPath(directory))
+  const selectedRow = useRef<HTMLButtonElement>(null)
   const [newFolder, setNewFolder] = useState<string>()
   const [newFile, setNewFile] = useState<string>()
   const [removing, setRemoving] = useState<Removal>()
   const [editing, setEditing] = useState<string>()
+  const [managingImages, setManagingImages] = useState<string>()
   const catalog = useLoad(`${root}:${kind}`, () => repository<Catalog>(root, 'catalog', { kind }), revision)
   const base = catalog.data?.directory ?? profile?.[kind].directory ?? kind
   const directories = catalog.data?.directories
-  const available = useMemo(() => catalog.data ? filterEntries(catalog.data.entries, directory, search, catalog.data.tags) : [], [catalog.data, directory, search])
+  const activeDirectory = directory && (!directories || directories.includes(directory)) ? directory : base
+  const available = useMemo(() => catalog.data ? filterEntries(catalog.data.entries, activeDirectory, search, catalog.data.tags) : [], [catalog.data, activeDirectory, search])
   const tree = useMemo(() => buildTree(base, directories ?? []), [base, directories])
+  const selected = available.find(item => item.path === selectedFile)
+  const creationDirectory = selected?.directory ?? activeDirectory
+  const entry = catalog.data?.entries.find(item => item.path === editing)
 
-  const entry = catalog.data?.entries.find(item => item.path === (editing ?? location.path))
+  useEffect(() => {
+    if (selected?.path) selectedRow.current?.scrollIntoView({ block: 'nearest' })
+  }, [selected?.path])
 
   function selectDirectory(path: string) {
     setDirectory(path)
-    setOpenDirectories(current => {
-      const next = { ...current, [base]: true }
-      for (let ancestor = path; ancestor.startsWith(base + '/'); ancestor = parentPath(ancestor)) {
-        next[ancestor] = true
-      }
-      return next
-    })
+    setSelectedFile(undefined)
   }
 
-  function pathActions(path: string): MenuItem[] {
-    return [
-      { label: '复制路径', icon: <Copy size={15} />, onSelect: () => void action.run('复制路径', () => {
-        const absolute = `${displayPath(root).replace(/\\$/, '')}\\${path.replaceAll('/', '\\')}`
-        return navigator.clipboard.writeText(absolute)
-      }, '已复制路径') },
-      { label: '在文件资源管理器中显示', icon: <FolderOpen size={15} />,
-        onSelect: () => void action.run('在文件资源管理器中显示', () => repository(root, 'reveal', { path })) },
-    ]
+  function showDirectory(path: string) {
+    selectDirectory(path)
+    setOpenDirectories(current => expandPath(path, current))
+  }
+
+  function showCreatedFile(path: string) {
+    setSearch('')
+    showDirectory(parentPath(path))
+    setSelectedFile(path)
+  }
+
+  function openEditor(path: string) {
+    void action.run('打开编辑器', () => repository(root, 'openEditor', { path }))
+  }
+
+  function revealAction(path: string): MenuItem {
+    return { label: '在资源管理器中定位', icon: <FolderOpen size={15} />,
+      onSelect: () => void action.run('在资源管理器中定位', () => repository(root, 'reveal', { path })) }
+  }
+
+  function copyPathAction(path: string, label: string): MenuItem {
+    return { label, icon: <Copy size={15} />,
+      onSelect: () => void action.run(label, () => navigator.clipboard.writeText(path), '已复制路径') }
+  }
+
+  function clearFileSelection(path: string) {
+    setSelectedFile(current => current === path ? undefined : current)
   }
 
   function folderActions(path: string): MenuItem[] {
     const isRoot = path === base
     return [
-      { label: '新建文件夹', icon: <FolderPlus size={15} />, disabled: !profile || kind === 'moments', onSelect: () => setNewFolder(path) },
-      { label: '新建文件', icon: <FilePlus2 size={15} />, disabled: !profile || (kind === 'moments' && !isRoot), onSelect: () => setNewFile(path) },
-      ...pathActions(path),
+      ...(kind !== 'moments' ? [
+        { label: '新建文件夹', icon: <FolderPlus size={15} />, disabled: !profile, onSelect: () => setNewFolder(path) },
+        { label: '新建文件', icon: <FilePlus size={15} />, disabled: !profile, onSelect: () => setNewFile(path) },
+      ] : []),
+      copyPathAction(`${displayPath(root).replace(/\\$/, '')}\\${path.replaceAll('/', '\\')}`, '复制路径'),
+      revealAction(path),
       { label: '删除', icon: <Trash2 size={15} />, destructive: true, disabled: isRoot, onSelect: () => setRemoving({ type: 'directory', path }) },
     ]
   }
 
   function fileActions(path: string): MenuItem[] {
     return [
-      { label: '在编辑器中打开', icon: <FilePenLine size={15} />, onSelect: () => void action.run('打开编辑器', () => repository(root, 'openEditor', { path })) },
-      ...pathActions(path),
-      { label: '删除', icon: <Trash2 size={15} />, destructive: true, disabled: !!action.pending,
+      { label: '使用外部编辑器打开', icon: <FilePenLine size={15} />, onSelect: () => openEditor(path) },
+      revealAction(path),
+      copyPathAction(path, '复制文件路径'),
+      ...(kind !== 'moments' ? [
+        { label: '管理图片资源', icon: <Images size={15} />, separatorBefore: true, onSelect: () => {
+          setSelectedFile(path)
+          setManagingImages(path)
+        } },
+      ] : []),
+      { label: '编辑元数据', icon: <ListTree size={15} />, separatorBefore: isMoments, onSelect: () => setEditing(path) },
+      { label: '删除文件', icon: <Trash2 size={15} />, separatorBefore: true, destructive: true, disabled: !!action.pending,
         onSelect: () => void action.run('检查文件', async () => {
           const revision = await repository<string>(root, 'contentRevision', { path })
           setRemoving({ type: 'file', path, revision })
@@ -87,59 +125,65 @@ function Library({ root, kind }: { root: string; kind: Kind }) {
     ]
   }
 
+  const list = <section className="content-list">
+    {isMoments ? <header className="pane-top moments-list-header">
+      <div><h2>全部动态</h2><small>{available.length} 条动态</small></div>
+      <Button variant="primary" disabled={!profile} onClick={() => create(kind)}><Plus size={17} />新建短动态</Button>
+    </header> : <header className="pane-top">
+      <strong title={activeDirectory}>{activeDirectory}</strong><span className="muted">{available.length} 个文件</span>
+    </header>}
+    <ScrollArea label="内容列表">{catalog.loading && !catalog.data ? <Skeleton label="加载内容列表" /> :
+      available.length === 0 ? <Empty title={search ? '没有匹配的内容' : isMoments ? '暂无动态' : '此目录暂无内容'} /> :
+      available.map(item => {
+        const items = fileActions(item.path)
+        const isSelected = selected?.path === item.path
+        return <ContextActionMenu key={item.path} items={items}><div className="content-row" data-selected={isSelected || undefined}>
+          <button type="button" className="content-open" aria-pressed={isSelected} ref={isSelected ? selectedRow : undefined}
+            onClick={() => setSelectedFile(item.path)} onDoubleClick={() => openEditor(item.path)}>
+            <FileText size={16} />
+            <span><strong title={item.title}>{item.title}</strong><small title={[item.path, ...item.labels].join(' · ')}>{item.path}{item.labels.length ? ` · ${item.labels.map(tag => catalog.data?.tags[tag] ?? tag).join('、')}` : ''}</small></span>
+            {item.malformed && <span className="text-error">元数据异常</span>}
+            {item.draft && <span className="badge">草稿</span>}
+            <time>{when(item.updated)}</time>
+          </button>
+          <ActionMenu label={`${item.title} 的文件操作`} items={items} />
+        </div></ContextActionMenu>
+      })}</ScrollArea>
+  </section>
+
   return <div className="page pane-page content-page">
     <div className="toolbar content-toolbar">
       <Segments choices={tabs} label="内容类型" value={kind} onChange={kind => go({ page: 'content', kind })} />
       <label className="search"><Search size={16} /><input aria-label="搜索内容" placeholder="搜索标题、路径、标签" value={search} onChange={event => setSearch(event.target.value)} /></label>
-      <div className="actions">
-        <Button disabled={!profile} onClick={() => setImages(true)}><FileImage size={16} />导入图片</Button>
-        <Button variant="primary" disabled={!profile} onClick={() => create(kind)}><Plus size={17} />新建{kindLabel[kind]}</Button>
-      </div>
     </div>
     <Message>{catalog.error}</Message>
-    <Split label="调整内容目录宽度" initial={224}
+    {isMoments ? list : <Split label="调整内容目录宽度" initial={224}
       left={<section className="tree-pane">
-        <header className="pane-top"><strong>目录</strong>{kind !== 'moments' && <IconButton label="新建文件夹" disabled={!profile} onClick={() => setNewFolder(directory || base)}><FolderPlus size={16} /></IconButton>}</header>
-        <ScrollArea label="内容目录"><Tree node={tree} root selected={directory || base} select={selectDirectory}
+        <header className="pane-top"><strong>目录</strong><div className="actions tree-tools">
+          <IconButton label="新建文件" disabled={!catalog.data} onClick={() => setNewFile(creationDirectory)}><FilePlus size={16} /></IconButton>
+          <IconButton label="新建文件夹" disabled={!catalog.data} onClick={() => setNewFolder(creationDirectory)}><FolderPlus size={16} /></IconButton>
+        </div></header>
+        <ScrollArea label="内容目录"><Tree node={tree} root selected={activeDirectory} select={selectDirectory}
           openDirectories={openDirectories} setExpanded={(path, open) => setOpenDirectories(current => ({ ...current, [path]: open }))} actions={folderActions} /></ScrollArea>
       </section>}
-      right={<section className="content-list">
-        <header className="pane-top"><strong title={directory || base}>{directory || base}</strong><span className="muted">{available.length} 个文件</span></header>
-        <ScrollArea label="内容列表">{catalog.loading && !catalog.data ? <Skeleton label="加载内容列表" /> :
-          available.length === 0 ? <Empty title={search ? '没有匹配的内容' : '此目录暂无内容'} /> :
-          available.map(item => {
-            const items = fileActions(item.path)
-            return <ContextActionMenu key={item.path} items={items}><div className="content-row">
-              <button className="content-open" onClick={() => setEditing(item.path)}>
-                <FileText size={16} />
-                <span><strong title={item.title}>{item.title}</strong><small title={[item.path, ...item.labels].join(' · ')}>{item.path}{item.labels.length ? ` · ${item.labels.map(tag => catalog.data?.tags[tag] ?? tag).join('、')}` : ''}</small></span>
-                {item.malformed && <span className="text-error">元数据异常</span>}
-                {item.draft && <span className="badge">草稿</span>}
-                <time>{when(item.updated)}</time>
-              </button>
-              <ActionMenu label={`${item.title} 的文件操作`} items={items} />
-            </div></ContextActionMenu>
-          })}</ScrollArea>
-      </section>} />
+      right={list} />}
     {newFolder && <FolderDialog root={root} kind={kind} base={base} directory={newFolder} onClose={() => setNewFolder(undefined)} onCreated={path => {
       setNewFolder(undefined)
-      selectDirectory(path)
+      showDirectory(path)
       reload()
     }} />}
     {newFile && <CreateContent kind={kind} category={newFile === base ? '' : newFile.slice(base.length + 1)}
-      onClose={() => setNewFile(undefined)} onCreated={path => selectDirectory(parentPath(path))} />}
+      onClose={() => setNewFile(undefined)} onCreated={showCreatedFile} />}
     {removing && <RemoveDialog root={root} kind={kind} target={removing} onClose={() => setRemoving(undefined)} onRemoved={() => {
-      if (removing.type === 'directory' && (directory === removing.path || directory.startsWith(removing.path + '/'))) {
-        selectDirectory(parentPath(removing.path))
-      }
+      if (removing.type === 'file') clearFileSelection(removing.path)
+      else if (activeDirectory === removing.path || activeDirectory.startsWith(removing.path + '/')) showDirectory(parentPath(removing.path))
+      else setSelectedFile(current => current?.startsWith(removing.path + '/') ? undefined : current)
       setRemoving(undefined)
       reload()
     }} />}
-    {images && <ImagesDialog kind={kind} onClose={() => setImages(false)} />}
-    {entry && <MetadataDialog key={entry.path} entry={entry} kind={kind} onClose={() => {
-      setEditing(undefined)
-      if (location.path) go({ page: 'content', kind })
-    }} />}
+    {entry && <MetadataDialog key={entry.path} entry={entry} kind={kind} onClose={() => setEditing(undefined)} onRemoved={() => clearFileSelection(entry.path)} />}
+    {managingImages && kind !== 'moments' && <ArticleImagesDialog key={managingImages} root={root} kind={kind}
+      path={managingImages} onClose={() => setManagingImages(undefined)} />}
   </div>
 }
 

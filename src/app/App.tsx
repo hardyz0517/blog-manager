@@ -122,8 +122,8 @@ export function App() {
 
   const [toast, setToast] = useState<string | null>(null)
   useEffect(() => {
-    if (!action.notice) return
     setToast(action.notice)
+    if (!action.notice) return
     const timer = window.setTimeout(() => setToast(null), 4200)
     return () => window.clearTimeout(timer)
   }, [action.notice])
@@ -174,7 +174,11 @@ export function App() {
     diffRevision: status.revision ?? 0, worktreeVersions: status.paths,
     staging,
     profile: profile.data, action, events, toolDownloads, location, go, saveSettings: setCached, updatePreferences, reload, revision,
-    create: setCreateKind, showPreview: () => setPreview(true),
+    create: (kind: Kind) => {
+      if (kind === 'docs') go({ page: 'content', kind })
+      else setCreateKind(kind)
+    },
+    showPreview: () => setPreview(true),
   }
   const pages: Record<Page, React.ReactNode> = { workspace: <Workspace />, content: <Content />, changes: <Changes />, history: <HistoryPage />, settings: <SettingsPage section={settingsSection} /> }
 

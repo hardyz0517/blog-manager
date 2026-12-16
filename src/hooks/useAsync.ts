@@ -55,7 +55,7 @@ export function useAction() {
       setPending(null)
     }
   }
-  return { pending, error, notice, run, clear: () => { setError(null); setNotice(null) } }
+  return { pending, error, notice, run, notify: setNotice, clear: () => { setError(null); setNotice(null) } }
 }
 
 export function useProgress() {

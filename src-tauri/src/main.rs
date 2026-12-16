@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod article_images;
 mod clone;
 mod commands;
 mod commit_message;

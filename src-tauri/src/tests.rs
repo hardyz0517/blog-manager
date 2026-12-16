@@ -13,6 +13,7 @@ struct Fixture {
     root: PathBuf,
     tools: PathBuf,
 }
+
 impl Fixture {
     fn new() -> Self {
         let storage = tempfile::tempdir().unwrap();
@@ -1127,6 +1128,321 @@ fn content_removal_checks_file_revisions_and_protects_directory_boundaries() {
 }
 
 #[test]
+fn docs_creation_and_metadata_use_the_requested_nested_directory() {
+    let fixture = Fixture::new();
+    let root = &fixture.root;
+    let profile = Profile::default();
+    let create = |category, stem| {
+        let input = serde_json::from_value(serde_json::json!({
+            "kind": "docs", "category": category, "title": "化学：氧化还原 #1", "description": "",
+            "stem": stem, "date": "2026-12-15T12:00:00+08:00", "authors": [], "tags": [],
+            "draft": false, "useMdx": false, "body": ""
+        }))
+        .unwrap();
+        content::create(root, &profile, &input)
+    };
+
+    assert_eq!(create("", "").unwrap(), "docs/化学：氧化还原 ＃1.md");
+    assert_eq!(
+        content::category(root, &profile, Kind::Docs, "note").unwrap(),
+        "docs/note"
+    );
+    assert_eq!(
+        create("note", "").unwrap(),
+        "docs/note/化学：氧化还原 ＃1.md"
+    );
+    assert_eq!(
+        content::category(root, &profile, Kind::Docs, "note/chemistry").unwrap(),
+        "docs/note/chemistry"
+    );
+    let path = create("note/chemistry", "化学 & 笔记").unwrap();
+    assert_eq!(path, "docs/note/chemistry/化学 & 笔记.md");
+    assert_eq!(
+        create("note/chemistry", "化学 & 笔记").unwrap(),
+        "docs/note/chemistry/化学 & 笔记-2.md"
+    );
+    assert_eq!(
+        create("note/chemistry", "非法:名称").unwrap(),
+        "docs/note/chemistry/非法-名称.md"
+    );
+
+    let catalog =
+        serde_json::to_value(content::catalog(root, &profile, Kind::Docs, None).unwrap()).unwrap();
+    assert_eq!(
+        catalog["directories"],
+        serde_json::json!(["docs/note", "docs/note/chemistry"])
+    );
+
+    fixture.run(&["add", "--", &path]);
+    fixture.run(&["commit", "-m", "Add note"]);
+    let original = fs::read_to_string(root.join(&path)).unwrap();
+    let meta = serde_json::to_value(content::metadata(root, &profile, &path).unwrap()).unwrap();
+    let revision = meta["revision"].as_str().unwrap();
+    assert!(original.contains("title: '化学：氧化还原 #1'"));
+    assert!(content::save_metadata(root, &profile, &path, revision, "title: [").is_err());
+    assert_eq!(fs::read_to_string(root.join(&path)).unwrap(), original);
+
+    let updated = "title: '新标题'\ndescription: 新描述\ndate: '2026-12-16T09:00:00+08:00'\ndraft: true\ncustom: [a, b] # keep\n";
+    content::save_metadata(root, &profile, &path, revision, updated).unwrap();
+    let reopened = serde_json::to_value(content::metadata(root, &profile, &path).unwrap()).unwrap();
+    assert_eq!(reopened["yaml"], updated);
+    assert!(root.join(&path).is_file());
+    assert!(!root.join("docs/note/chemistry/新标题.md").exists());
+    assert!(fs::read_to_string(root.join(&path))
+        .unwrap()
+        .ends_with("\n## 内容\n\n从这里开始写。\n"));
+    assert!(fixture.status()["changes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|change| change["path"] == path && change["worktree"] == "M"));
+}
+
+#[test]
+fn new_document_paths_follow_titles_and_recheck_collisions_on_create() {
+    let fixture = Fixture::new();
+    let root = &fixture.root;
+    let mut profile = Profile::default();
+    profile.blog.extension = "mdx".into();
+    profile.docs.extension = "mdx".into();
+    fixture.write("blog/life/Hello World.MDX", "existing MDX");
+    fixture.write("blog/life/hello world-2.md", "existing Markdown");
+
+    let create = |kind: Kind, category: &str, title: &str, stem: &str| {
+        let input = serde_json::from_value(serde_json::json!({
+            "kind": kind, "category": category, "title": title, "description": "",
+            "stem": stem, "date": "2026-12-15T12:00:00+08:00", "authors": [], "tags": [],
+            "draft": false, "body": ""
+        }))
+        .unwrap();
+        content::create(root, &profile, &input)
+    };
+    let preview = |kind, category, title, stem| {
+        let preview =
+            content::preview_document_path(root, &profile, kind, category, title, stem).unwrap();
+        serde_json::to_value(preview).unwrap()
+    };
+
+    let first = preview(Kind::Blog, "life", "Hello World", "");
+    assert_eq!(first["stem"], "Hello World");
+    assert_eq!(first["path"], "blog/life/Hello World-3.md");
+    fixture.write("blog/life/HELLO WORLD-3.md", "added after preview");
+    assert_eq!(
+        create(Kind::Blog, "life", "Hello World", "").unwrap(),
+        "blog/life/Hello World-4.md"
+    );
+    assert_eq!(
+        create(Kind::Blog, "life", "Hello World", "").unwrap(),
+        "blog/life/Hello World-5.md"
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("blog/life/HELLO WORLD-3.md")).unwrap(),
+        "added after preview"
+    );
+
+    for (title, filename) in [
+        ("日记", "日记.md"),
+        ("两年冬月周记·卷一", "两年冬月周记·卷一.md"),
+        ("物质的结构与性质", "物质的结构与性质.md"),
+        ("电势与电场", "电势与电场.md"),
+        ("C++ 基础", "C++ 基础.md"),
+        ("数据结构：树与图", "数据结构：树与图.md"),
+        ("A:B/C\\D?*. ", "A-B-C-D--.md"),
+        ("运算（50%） #1", "运算（50％） ＃1.md"),
+        ("CON.txt", "-CON.txt.md"),
+        ("LPT²", "-LPT².md"),
+        ("_笔记", "-_笔记.md"),
+    ] {
+        let expected = format!("docs/note/chemistry/{filename}");
+        assert_eq!(
+            preview(Kind::Docs, "note/chemistry", title, "")["path"],
+            expected
+        );
+        assert_eq!(
+            create(Kind::Docs, "note/chemistry", title, "").unwrap(),
+            expected
+        );
+    }
+    assert!(create(Kind::Docs, "", "", "手动文件.md").is_err());
+    assert!(create(Kind::Docs, "", " ... ", "").is_err());
+    let long_title = "化".repeat(100);
+    assert_eq!(
+        create(Kind::Docs, "", &long_title, "").unwrap(),
+        format!("docs/{}.md", "化".repeat(76))
+    );
+
+    let manual = "Handwritten 笔记.MDX";
+    let before = preview(Kind::Docs, "note", "原题", manual);
+    let after = preview(Kind::Docs, "note", "改过的标题", manual);
+    assert_eq!(before, after);
+    assert_eq!(after["path"], "docs/note/Handwritten 笔记.md");
+    let path = create(Kind::Docs, "note", "改过的标题", manual).unwrap();
+    assert_eq!(path, "docs/note/Handwritten 笔记.md");
+    let metadata = serde_json::to_value(content::metadata(root, &profile, &path).unwrap()).unwrap();
+    let yaml: serde_yaml_ng::Value =
+        serde_yaml_ng::from_str(metadata["yaml"].as_str().unwrap()).unwrap();
+    assert_eq!(yaml["title"], "改过的标题");
+    assert!(yaml.get("slug").is_none());
+}
+
+#[test]
+fn composer_creates_text_and_ordered_photos_with_site_compatible_front_matter() {
+    let fixture = Fixture::new();
+    let root = &fixture.root;
+    let profile = Profile::default();
+    fixture.write(
+        "moments/_template.md",
+        "---\ndate: placeholder\n---\n模板说明\n",
+    );
+    let sources = tempfile::tempdir().unwrap();
+    let first = sources.path().join("cover.PNG");
+    let second = sources.path().join("detail.jpg");
+    let png = b"\x89PNG\r\n\x1a\nfirst";
+    let jpeg = b"\xff\xd8\xffsecond";
+    fs::write(&first, png).unwrap();
+    fs::write(&second, jpeg).unwrap();
+    let selected = |path: &Path, bytes: &[u8]| {
+        let preview = content::moment_photo_preview(path).unwrap();
+        assert_eq!(&preview[64..], bytes);
+        serde_json::from_value(serde_json::json!({
+            "source": path, "revision": std::str::from_utf8(&preview[..64]).unwrap()
+        }))
+        .unwrap()
+    };
+    let cover = selected(&first, png);
+    let detail = selected(&second, jpeg);
+    assert!(!root.join("static").exists());
+    assert!(content::create_moment(root, &profile, " \r\n", &[]).is_err());
+
+    let text = "中文你好 😄\r\nSecond line\r\n\r\n{文字} <tag> # 标题\n";
+    let text_path = content::create_moment(root, &profile, text, &[]).unwrap();
+    let raw = fs::read_to_string(root.join(&text_path)).unwrap();
+    let yaml = raw.split("---\n").nth(1).unwrap();
+    let fields: serde_yaml_ng::Value = serde_yaml_ng::from_str(yaml).unwrap();
+    let date = fields["date"].as_str().unwrap();
+    let year = &date[..4];
+    assert!(date.ends_with("+08:00"));
+    let saved_at = chrono::DateTime::parse_from_rfc3339(date).unwrap();
+    assert_eq!(
+        text_path,
+        format!("moments/{}.md", saved_at.format("%Y-%m-%d-%H-%M-%S"))
+    );
+    assert_eq!(fields.as_mapping().unwrap().len(), 1);
+    assert!(
+        raw.ends_with("中文你好 😄  \nSecond line\n\n&#123;文字&#125; &#60;tag&#62; &#35; 标题\n")
+    );
+    assert!(!root.join("static").exists());
+
+    let asset_dir = format!("static/img/moments/{year}");
+    fixture.write(&format!("{asset_dir}/cover.png"), b"previous image");
+    let image_only = content::create_moment(root, &profile, "", &[cover]).unwrap();
+    let image_only_raw = fs::read_to_string(root.join(&image_only)).unwrap();
+    assert!(image_only_raw.ends_with("\n---\n"));
+    let cover_url = format!("/img/moments/{year}/cover-2.png");
+    assert!(image_only_raw.contains(&format!("images:\n  - '{cover_url}'\n")));
+
+    let cover_again = selected(&first, png);
+    let album = content::create_moment(root, &profile, "多图 😄", &[detail, cover_again]).unwrap();
+    assert_ne!(image_only, text_path);
+    assert_ne!(album, text_path);
+    assert_ne!(album, image_only);
+    let album_raw = fs::read_to_string(root.join(&album)).unwrap();
+    let album_yaml: serde_yaml_ng::Value =
+        serde_yaml_ng::from_str(album_raw.split("---\n").nth(1).unwrap()).unwrap();
+    assert_eq!(
+        album_yaml["images"],
+        serde_yaml_ng::to_value([
+            format!("/img/moments/{year}/detail.jpg"),
+            format!("/img/moments/{year}/cover-3.png")
+        ])
+        .unwrap()
+    );
+    assert!(album_raw.ends_with("\n多图 😄\n"));
+    assert_eq!(
+        fs::read(root.join(format!("{asset_dir}/cover.png"))).unwrap(),
+        b"previous image"
+    );
+    assert_eq!(
+        fs::read(root.join(format!("{asset_dir}/cover-3.png"))).unwrap(),
+        png
+    );
+    assert_eq!(
+        fs::read(root.join(format!("{asset_dir}/detail.jpg"))).unwrap(),
+        jpeg
+    );
+    let status = fixture.status();
+    let paths = status["changes"].as_array().unwrap();
+    assert!(paths.iter().any(|change| change["path"] == album));
+    assert!(paths
+        .iter()
+        .any(|change| change["path"] == format!("{asset_dir}/cover-3.png")));
+}
+
+#[test]
+fn composer_rejects_invalid_photos_and_rolls_back_without_touching_existing_images() {
+    let fixture = Fixture::new();
+    let root = &fixture.root;
+    let profile = Profile::default();
+    let photos = tempfile::tempdir().unwrap();
+    let valid = photos.path().join("photo.png");
+    let changed = photos.path().join("changed.png");
+    let oversized = photos.path().join("oversized.jpg");
+    let unsupported = photos.path().join("photo.txt");
+    let wrong_signature = photos.path().join("fake.jpg");
+    let png = b"\x89PNG\r\n\x1a\nimage";
+    fs::write(&valid, png).unwrap();
+    fs::write(&changed, png).unwrap();
+    fs::write(&unsupported, png).unwrap();
+    fs::write(&wrong_signature, png).unwrap();
+    fs::File::create(&oversized)
+        .unwrap()
+        .set_len(40_000_001)
+        .unwrap();
+    assert!(content::moment_photo_preview(&oversized)
+        .unwrap_err()
+        .message
+        .contains("40 MB"));
+    assert!(content::moment_photo_preview(&unsupported)
+        .unwrap_err()
+        .message
+        .contains("PNG"));
+    assert!(content::moment_photo_preview(&wrong_signature)
+        .unwrap_err()
+        .message
+        .contains("格式不符"));
+
+    let preview = content::moment_photo_preview(&valid).unwrap();
+    let revision = std::str::from_utf8(&preview[..64]).unwrap();
+    let selection = |source: &Path| {
+        serde_json::from_value(serde_json::json!({ "source": source, "revision": revision }))
+            .unwrap()
+    };
+    let date = content::create_moment(root, &profile, "已有动态", &[]).unwrap();
+    let year = &date["moments/".len()..][..4];
+    let existing = format!("static/img/moments/{year}/photo.png");
+    fixture.write(&existing, b"previous image");
+    fs::write(&changed, b"\x89PNG\r\n\x1a\nchanged").unwrap();
+    let error = content::create_moment(
+        root,
+        &profile,
+        "保存失败",
+        &[selection(&valid), selection(&changed)],
+    )
+    .unwrap_err();
+    assert_eq!(error.code, "changed");
+    assert!(error.message.contains("changed.png"));
+    assert_eq!(fs::read(root.join(&existing)).unwrap(), b"previous image");
+    assert_eq!(
+        fs::read_dir(root.join(&existing).parent().unwrap())
+            .unwrap()
+            .count(),
+        1
+    );
+    assert_eq!(fs::read_dir(root.join("moments")).unwrap().count(), 1);
+    assert!(content::create_moment(root, &profile, "", &[selection(&valid)]).is_ok());
+}
+
+#[test]
 fn content_follows_repo_templates_and_keeps_body_and_unknown_metadata() {
     let fixture = Fixture::new();
     let root = &fixture.root;
@@ -1145,12 +1461,15 @@ fn content_follows_repo_templates_and_keeps_body_and_unknown_metadata() {
         "---\ntitle: template\n---\n\n摘要\n\n{/* truncate */}\n",
     );
     let input = |kind, category, title, stem, authors, tags| {
-        serde_json::from_value(serde_json::json!({
-        "kind": kind, "category": category, "title": title, "description": "测试：\"引号\"", "stem": stem,
-        "date": "2026-12-08T12:00:00+08:00", "authors": authors, "tags": tags, "draft": false, "body": "正文"
-    })).unwrap()
+        serde_json::json!({
+            "kind": kind, "category": category, "title": title, "description": "测试：\"引号\"", "stem": stem,
+            "date": "2026-12-08T12:00:00+08:00", "authors": authors, "tags": tags, "draft": false, "body": "正文"
+        })
     };
-    let post = input(
+    let create = |profile: &Profile, input| {
+        content::create(root, profile, &serde_json::from_value(input).unwrap()).unwrap()
+    };
+    let mut post = input(
         "blog",
         "题解",
         "标题：\"引号\"",
@@ -1158,29 +1477,39 @@ fn content_follows_repo_templates_and_keeps_body_and_unknown_metadata() {
         vec!["author"],
         vec!["oi"],
     );
-    let first = content::create(root, &profile, &post).unwrap();
-    assert_eq!(first, "blog/题解/特殊 & 标题.mdx");
+    let first = create(&profile, post.clone());
+    assert_eq!(first, "blog/题解/特殊 & 标题.md");
+    let markdown = fs::read_to_string(root.join(&first)).unwrap();
+    assert!(markdown.contains("mdx:\n  format: md\n"));
+    assert!(markdown.ends_with("\n摘要\n\n<!-- truncate -->\n"));
+
+    let mut legacy_profile = profile.clone();
+    legacy_profile.blog.extension = "mdx".into();
+    post["useMdx"] = false.into();
     assert_eq!(
-        content::create(root, &profile, &post).unwrap(),
-        "blog/题解/特殊 & 标题-2.mdx"
+        create(&legacy_profile, post.clone()),
+        "blog/题解/特殊 & 标题-2.md"
     );
-    let note = input("docs", "物理", "静电", "", vec![], vec![]);
-    assert_eq!(
-        content::create(root, &profile, &note).unwrap(),
-        "docs/物理/note-2026-12-08.md"
-    );
-    let moment = input("moments", "", "", "", vec![], vec![]);
-    assert_eq!(
-        content::create(root, &profile, &moment).unwrap(),
-        "moments/2026-12-08.md"
-    );
-    assert_eq!(
-        content::create(root, &profile, &moment).unwrap(),
-        "moments/2026-12-08-2.md"
-    );
-    assert!(fs::read_to_string(root.join(&first))
+    post["useMdx"] = true.into();
+    let mdx = create(&profile, post);
+    assert_eq!(mdx, "blog/题解/特殊 & 标题-3.mdx");
+    assert!(fs::read_to_string(root.join(mdx))
         .unwrap()
-        .contains("{/* truncate */}"));
+        .ends_with("\n摘要\n\n{/* truncate */}\n"));
+
+    let mut note = input("docs", "物理", "静电", "", vec![], vec![]);
+    assert_eq!(create(&profile, note.clone()), "docs/物理/静电.md");
+    note["useMdx"] = true.into();
+    assert_eq!(create(&profile, note), "docs/物理/静电-2.mdx");
+    let mut moment = input("moments", "", "", "", vec![], vec![]);
+    moment["date"] = "2026-12-15T20:30:45+08:00".into();
+    fixture.write("moments/2026-12-15.md", "已有动态");
+    assert_eq!(
+        create(&profile, moment.clone()),
+        "moments/2026-12-15-20-30-45.md"
+    );
+    moment["useMdx"] = true.into();
+    assert_eq!(create(&profile, moment), "moments/2026-12-15-20-30-45-2.md");
 
     fixture.write(
         &first,

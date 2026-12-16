@@ -3,13 +3,13 @@ use crate::{
     git,
     process::{AppError, Result},
 };
-use chrono::{FixedOffset, Utc};
+use chrono::{DateTime, FixedOffset, SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
 use serde_yaml_ng::Value;
 use sha2::{Digest, Sha256};
 use std::{
-    collections::BTreeMap,
-    fs::{self, File, OpenOptions},
+    collections::{BTreeMap, HashSet},
+    fs::{self, File},
     io::{Read, Write},
     path::{Path, PathBuf},
 };
@@ -49,12 +49,26 @@ pub struct NewContent {
     pub category: String,
     title: String,
     description: String,
+    #[serde(default)]
     stem: String,
     date: String,
     authors: Vec<String>,
     tags: Vec<String>,
     draft: bool,
+    use_mdx: Option<bool>,
     body: String,
+}
+
+#[derive(Serialize)]
+pub struct DocumentPathPreview {
+    stem: String,
+    path: String,
+}
+
+#[derive(Deserialize)]
+pub struct MomentPhoto {
+    source: PathBuf,
+    revision: String,
 }
 
 #[derive(Serialize)]
@@ -72,15 +86,15 @@ pub struct Image {
     preview: Option<String>,
 }
 
-fn timestamp(profile: &Profile) -> Result<String> {
+const MOMENT_FILENAME_FORMAT: &str = "%Y-%m-%d-%H-%M-%S";
+
+fn current_time(profile: &Profile) -> Result<DateTime<FixedOffset>> {
     let offset = profile
         .timezone_offset
         .checked_mul(60)
         .and_then(FixedOffset::east_opt)
         .ok_or_else(|| AppError::input("无效的时区分钟偏移"))?;
-    Ok(Utc::now()
-        .with_timezone(&offset)
-        .to_rfc3339_opts(chrono::SecondsFormat::Secs, false))
+    Ok(Utc::now().with_timezone(&offset))
 }
 
 fn yaml_value(yaml: &str) -> Result<Value> {
@@ -92,7 +106,7 @@ fn yaml_value(yaml: &str) -> Result<Value> {
     Ok(parsed)
 }
 
-fn read_small(path: &Path, limit: u64) -> Result<String> {
+pub(crate) fn read_small(path: &Path, limit: u64) -> Result<String> {
     let file = File::open(path)?;
     let mut body = String::new();
     file.take(limit + 1).read_to_string(&mut body)?;
@@ -330,7 +344,7 @@ pub fn catalog(
         default_tags,
         recent_category,
         extension: section.extension.clone(),
-        date: timestamp(profile)?,
+        date: current_time(profile)?.to_rfc3339_opts(SecondsFormat::Secs, false),
     })
 }
 
@@ -379,40 +393,97 @@ fn yaml_list(values: &[String]) -> String {
     )
 }
 
+fn document_stem(title: &str, override_stem: &str) -> Result<String> {
+    if title.trim().is_empty() {
+        return Err(AppError::input("请填写标题"));
+    }
+    let requested = override_stem.trim();
+    let name = if requested.is_empty() {
+        title.trim()
+    } else {
+        match requested.rsplit_once('.') {
+            Some((stem, ext))
+                if ext.eq_ignore_ascii_case("md") || ext.eq_ignore_ascii_case("mdx") =>
+            {
+                stem
+            }
+            _ => requested,
+        }
+    };
+    let mut stem: String = name
+        .chars()
+        .map(|c| match c {
+            '#' => '＃',
+            '%' => '％',
+            c if config::invalid_filename_character(c) => '-',
+            c => c,
+        })
+        .collect();
+    // Leave room for a collision suffix and extension on Windows and UTF-8 filesystems.
+    const MAX_STEM_BYTES: usize = 230;
+    let mut end = stem.len().min(MAX_STEM_BYTES);
+    while !stem.is_char_boundary(end) {
+        end -= 1;
+    }
+    stem.truncate(end);
+    let trimmed = stem.trim_end_matches(|c: char| c == '.' || c.is_whitespace());
+    if trimmed.trim().is_empty() {
+        return Err(AppError::input("请输入可用的文件名"));
+    }
+    stem.truncate(trimmed.len());
+    // Docusaurus ignores dot/underscore-prefixed source files.
+    if stem.starts_with(['.', '_']) || config::reserved_device_name(&stem) {
+        stem.insert(0, '-');
+    }
+    config::file_component(&stem)?;
+    Ok(stem)
+}
+
+pub fn preview_document_path(
+    root: &Path,
+    profile: &Profile,
+    kind: Kind,
+    category: &str,
+    title: &str,
+    stem: &str,
+) -> Result<DocumentPathPreview> {
+    if kind == Kind::Moments {
+        return Err(AppError::input("短动态使用日期命名"));
+    }
+    let dir = subdirectory(root, profile, kind, category)?;
+    let stem = document_stem(title, stem)?;
+    let target = available_files(&dir, &stem, "md", "", true)?
+        .next()
+        .transpose()?
+        .ok_or_else(too_many_files)?;
+    Ok(DocumentPathPreview {
+        path: relative(root, &target)?,
+        stem,
+    })
+}
+
 pub fn create(root: &Path, profile: &Profile, input: &NewContent) -> Result<String> {
     let section = profile.section(input.kind);
     let dir = subdirectory(root, profile, input.kind, &input.category)?;
     let moment = input.kind == Kind::Moments;
     let blog = input.kind == Kind::Blog;
+    let ext = if !moment && input.use_mdx == Some(true) {
+        "mdx"
+    } else {
+        "md"
+    };
     let title = input.title.trim();
-    if !moment && title.is_empty() {
-        return Err(AppError::input("请填写标题"));
-    }
     let date = if input.date.trim().is_empty() {
-        timestamp(profile)?
+        current_time(profile)?
     } else {
-        input.date.trim().to_owned()
+        DateTime::parse_from_rfc3339(input.date.trim())
+            .map_err(|_| AppError::input("日期须包含时区，例如 2026-12-08T12:00:00+08:00"))?
     };
-    let date = chrono::DateTime::parse_from_rfc3339(&date)
-        .map_err(|_| AppError::input("日期须包含时区，例如 2026-12-08T12:00:00+08:00"))?;
-    let day = date.format("%Y-%m-%d").to_string();
     let stem = if moment {
-        day.clone()
-    } else if input.stem.trim().is_empty() {
-        format!("{}-{day}", if blog { "post" } else { "note" })
+        date.format(MOMENT_FILENAME_FORMAT).to_string()
     } else {
-        input.stem.trim().to_owned()
+        document_stem(title, &input.stem)?
     };
-    config::file_component(&stem)?;
-    if stem.starts_with(['.', '_'])
-        || stem.to_ascii_lowercase().ends_with(".md")
-        || stem.to_ascii_lowercase().ends_with(".mdx")
-        || stem.encode_utf16().count() > 100
-    {
-        return Err(AppError::input(
-            "文件名须为普通文件名，不含扩展名，最多 100 个字符",
-        ));
-    }
     let mut fields = Vec::new();
     if !title.is_empty() {
         fields.push(format!("title: {}", yaml_string(title)));
@@ -425,7 +496,7 @@ pub fn create(root: &Path, profile: &Profile, input: &NewContent) -> Result<Stri
         };
         fields.push(format!("description: {}", yaml_string(description)));
     }
-    let date = date.to_rfc3339_opts(chrono::SecondsFormat::Secs, false);
+    let date = date.to_rfc3339_opts(SecondsFormat::Secs, false);
     fields.push(format!(
         "date: {}",
         if moment { yaml_string(&date) } else { date }
@@ -460,6 +531,13 @@ pub fn create(root: &Path, profile: &Profile, input: &NewContent) -> Result<Stri
             body = parts(&read_small(&path, 1_000_000)?)?.body.to_owned();
         }
     }
+    if blog && ext == "md" {
+        body = body.replacen("{/* truncate */}", "<!-- truncate -->", 1);
+        if body.contains("<!-- truncate -->") {
+            // Docusaurus can parse .md as MDX by default, where HTML comments are invalid.
+            fields.push("mdx:\n  format: md".into());
+        }
+    }
     if moment && !input.body.trim().is_empty() {
         body = format!("\n{}\n", input.body.trim());
     }
@@ -467,10 +545,65 @@ pub fn create(root: &Path, profile: &Profile, input: &NewContent) -> Result<Stri
     yaml_value(&yaml)?;
     let raw = format!("---\n{yaml}\n---\n{body}");
     fs::create_dir_all(&dir)?;
-    let ext = if moment { "md" } else { &section.extension };
     let extra = if moment && input.draft { "-draft" } else { "" };
     let dst = unique_file(&dir, &stem, ext, extra, true, raw.as_bytes())?;
     relative(root, &dst)
+}
+
+fn too_many_files() -> AppError {
+    AppError::input("同名文件过多，请更换名称")
+}
+
+fn available_files<'a>(
+    dir: &'a Path,
+    stem: &'a str,
+    ext: &'a str,
+    extra: &'a str,
+    alternate: bool,
+) -> Result<impl Iterator<Item = Result<PathBuf>> + 'a> {
+    let mut existing = HashSet::new();
+    if alternate {
+        match fs::read_dir(dir) {
+            Ok(entries) => {
+                for entry in entries {
+                    existing.insert(entry?.file_name().to_string_lossy().to_lowercase());
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    let occupied = move |filename: &str| -> Result<bool> {
+        if existing.contains(&filename.to_lowercase()) {
+            return Ok(true);
+        }
+        match fs::symlink_metadata(dir.join(filename)) {
+            Ok(_) => Ok(true),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error.into()),
+        }
+    };
+    Ok((1..10_000).filter_map(move |sequence| {
+        let name = if sequence == 1 {
+            format!("{stem}{extra}")
+        } else {
+            format!("{stem}-{sequence}{extra}")
+        };
+        let filename = format!("{name}.{ext}");
+        let free = || -> Result<bool> {
+            Ok(!occupied(&filename)?
+                && (!alternate
+                    || !occupied(&format!(
+                        "{name}.{}",
+                        if ext == "md" { "mdx" } else { "md" }
+                    ))?))
+        };
+        match free() {
+            Ok(true) => Some(Ok(dir.join(filename))),
+            Ok(false) => None,
+            Err(error) => Some(Err(error)),
+        }
+    }))
 }
 
 fn unique_file(
@@ -481,37 +614,23 @@ fn unique_file(
     alternate: bool,
     bytes: &[u8],
 ) -> Result<PathBuf> {
-    for sequence in 1..10_000 {
-        let name = if sequence == 1 {
-            format!("{stem}{extra}")
-        } else {
-            format!("{stem}-{sequence}{extra}")
-        };
-        let path = dir.join(format!("{name}.{ext}"));
-        if alternate
-            && dir
-                .join(format!("{name}.{}", if ext == "md" { "mdx" } else { "md" }))
-                .exists()
-        {
-            continue;
-        }
-        match OpenOptions::new().write(true).create_new(true).open(&path) {
-            Ok(mut f) => {
-                if let Err(err) = f.write_all(bytes).and_then(|_| f.sync_all()) {
-                    drop(f);
-                    let _ = fs::remove_file(&path);
-                    return Err(err.into());
-                }
-                return Ok(path);
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(e) => return Err(e.into()),
+    let mut temporary = tempfile::Builder::new()
+        .prefix(".blogmanager-")
+        .tempfile_in(dir)?;
+    temporary.write_all(bytes)?;
+    temporary.as_file().sync_all()?;
+    for candidate in available_files(dir, stem, ext, extra, alternate)? {
+        let path = candidate?;
+        match temporary.persist_noclobber(&path) {
+            Ok(_) => return Ok(path),
+            Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => temporary = e.file,
+            Err(e) => return Err(e.error.into()),
         }
     }
-    Err(AppError::input("同名文件过多，请更换名称"))
+    Err(too_many_files())
 }
 
-fn document_path(root: &Path, profile: &Profile, path: &str) -> Result<PathBuf> {
+pub(crate) fn document_path(root: &Path, profile: &Profile, path: &str) -> Result<PathBuf> {
     let file = confined(root, path)?;
     if ![Kind::Blog, Kind::Docs, Kind::Moments]
         .into_iter()
@@ -527,6 +646,18 @@ fn document_path(root: &Path, profile: &Profile, path: &str) -> Result<PathBuf> 
         return Err(AppError::input("请选择内容目录中的 Markdown 文件"));
     }
     Ok(file)
+}
+
+pub(crate) fn article_path(root: &Path, profile: &Profile, kind: Kind, name: &str) -> Result<PathBuf> {
+    let path = document_path(root, profile, name)?;
+    let section = confined(root, &profile.section(kind).directory)?;
+    if kind == Kind::Moments || path == section || !path.starts_with(section) {
+        return Err(AppError::input("请选择当前 Blog 或 Docs 分区中的文章"));
+    }
+    if !path.is_file() {
+        return Err(AppError::input("文章不存在或不是普通文件"));
+    }
+    Ok(path)
 }
 
 pub fn metadata(root: &Path, profile: &Profile, name: &str) -> Result<Metadata> {
@@ -600,7 +731,7 @@ pub fn revision(root: &Path, profile: &Profile, name: &str) -> Result<String> {
     file_revision(&document_path(root, profile, name)?)
 }
 
-fn file_revision(path: &Path) -> Result<String> {
+pub(crate) fn file_revision(path: &Path) -> Result<String> {
     if !path.metadata()?.is_file() {
         return Err(AppError::input("请选择 Markdown 文件"));
     }
@@ -647,10 +778,11 @@ fn recycle(path: &Path) -> Result<()> {
     trash::delete(config::display(path)).map_err(|error| AppError::new("trash", error.to_string()))
 }
 
-pub fn import_image(root: &Path, profile: &Profile, kind: Kind, source: &Path) -> Result<Image> {
-    let meta = source.metadata()?;
-    if !source.is_absolute() || !meta.is_file() || meta.len() > 40_000_000 {
-        return Err(AppError::input("请选择小于 40 MB 的本地图片文件"));
+pub(crate) const MAX_IMAGE_BYTES: u64 = 40_000_000;
+
+fn read_image(source: &Path) -> Result<(String, Vec<u8>)> {
+    if !source.is_absolute() || !source.metadata()?.is_file() {
+        return Err(AppError::input("请选择本地图片文件"));
     }
     let ext = source
         .extension()
@@ -663,11 +795,36 @@ pub fn import_image(root: &Path, profile: &Profile, kind: Kind, source: &Path) -
     ) {
         return Err(AppError::input("支持 PNG、JPEG、GIF、WebP、BMP、ICO"));
     }
-    let bytes = fs::read(source)?;
-    let signature = git::image(bytes.iter().copied().take(16).collect());
-    if signature.is_none() {
-        return Err(AppError::input("无法识别图片格式"));
+    let file = File::open(source)?;
+    if file.metadata()?.len() > MAX_IMAGE_BYTES {
+        return Err(AppError::input("图片超过 40 MB"));
     }
+    let mut bytes = Vec::new();
+    file.take(MAX_IMAGE_BYTES + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_IMAGE_BYTES {
+        return Err(AppError::input("图片超过 40 MB"));
+    }
+    let expected = match ext.as_str() {
+        "jpg" => "jpeg",
+        "ico" => "x-icon",
+        other => other,
+    };
+    if git::image_type(&bytes) != Some(expected) {
+        return Err(AppError::input("图片内容与文件格式不符或已损坏"));
+    }
+    Ok((ext, bytes))
+}
+
+pub fn moment_photo_preview(source: &Path) -> Result<Vec<u8>> {
+    let (_, bytes) = read_image(source)?;
+    let revision = format!("{:x}", Sha256::digest(&bytes));
+    let mut preview = Vec::with_capacity(revision.len() + bytes.len());
+    preview.extend_from_slice(revision.as_bytes());
+    preview.extend_from_slice(&bytes);
+    Ok(preview)
+}
+
+fn image_stem(source: &Path) -> String {
     let stem = source
         .file_stem()
         .and_then(|s| s.to_str())
@@ -686,36 +843,49 @@ pub fn import_image(root: &Path, profile: &Profile, kind: Kind, source: &Path) -
         })
         .collect::<String>();
     let stem = stem.trim_matches('-');
-    let stem = if stem.is_empty() || config::file_component(stem).is_err() {
-        "image"
+    if stem.is_empty() || config::file_component(stem).is_err() {
+        "image".into()
     } else {
-        stem
-    };
-    let section = profile.section(kind);
-    let assets = if kind == Kind::Moments {
-        format!("{}/{}", section.assets, &timestamp(profile)?[..4])
-    } else {
-        section.assets.clone()
-    };
-    let dir = confined(root, &assets)?;
+        stem.into()
+    }
+}
+
+fn moment_assets(profile: &Profile, year: &str) -> String {
+    format!("{}/{}", profile.moments.assets, year)
+}
+
+fn image_destination(root: &Path, assets: &str) -> Result<(PathBuf, String)> {
+    let dir = confined(root, assets)?;
     let public_assets = assets
         .strip_prefix("static/")
         .ok_or_else(|| AppError::input("资源目录必须位于 static/"))?;
-    fs::create_dir_all(&dir)?;
-    let target = unique_file(&dir, stem, &ext, "", false, &bytes)?;
     let encoded_assets = public_assets
         .split('/')
-        .map(|part| {
-            url::form_urlencoded::byte_serialize(part.as_bytes())
-                .collect::<String>()
-                .replace('+', "%20")
-        })
+        .map(|part| url::form_urlencoded::byte_serialize(part.as_bytes()).collect::<String>())
         .collect::<Vec<_>>()
         .join("/");
-    let public_url = format!(
-        "/{encoded_assets}/{}",
+    Ok((dir, format!("/{encoded_assets}")))
+}
+
+fn image_url(base: &str, target: &Path) -> String {
+    format!(
+        "{base}/{}",
         target.file_name().unwrap_or_default().to_string_lossy()
-    );
+    )
+}
+
+pub fn import_image(root: &Path, profile: &Profile, kind: Kind, source: &Path) -> Result<Image> {
+    let (ext, bytes) = read_image(source)?;
+    let section = profile.section(kind);
+    let assets = if kind == Kind::Moments {
+        moment_assets(profile, &current_time(profile)?.format("%Y").to_string())
+    } else {
+        section.assets.clone()
+    };
+    let (dir, public_assets) = image_destination(root, &assets)?;
+    fs::create_dir_all(&dir)?;
+    let target = unique_file(&dir, &image_stem(source), &ext, "", false, &bytes)?;
+    let public_url = image_url(&public_assets, &target);
     let preview = if bytes.len() <= 4_000_000 {
         git::image(bytes)
     } else {
@@ -727,4 +897,137 @@ pub fn import_image(root: &Path, profile: &Profile, kind: Kind, source: &Path) -
         public_url,
         preview,
     })
+}
+
+pub fn create_moment(
+    root: &Path,
+    profile: &Profile,
+    body: &str,
+    photos: &[MomentPhoto],
+) -> Result<String> {
+    if body.trim().is_empty() && photos.is_empty() {
+        return Err(AppError::input("请填写文字或添加图片"));
+    }
+    let saved_at = current_time(profile)?;
+    let stem = saved_at.format(MOMENT_FILENAME_FORMAT).to_string();
+    let date = saved_at.to_rfc3339_opts(SecondsFormat::Secs, false);
+    let dir = subdirectory(root, profile, Kind::Moments, "")?;
+    fs::create_dir_all(&dir)?;
+    let mut yaml = format!("date: {}\n", yaml_string(&date));
+    let mut created = Vec::new();
+    let result = (|| {
+        if !photos.is_empty() {
+            let (assets, public_assets) =
+                image_destination(root, &moment_assets(profile, &date[..4]))?;
+            if !public_assets.starts_with("/img/moments/") {
+                return Err(AppError::input("动态图片目录必须位于 static/img/moments/"));
+            }
+            fs::create_dir_all(&assets)?;
+            yaml.push_str("images:\n");
+            for photo in photos {
+                let target = (|| {
+                    let (ext, bytes) = read_image(&photo.source)?;
+                    if format!("{:x}", Sha256::digest(&bytes)) != photo.revision {
+                        return Err(AppError::new("changed", "图片已修改，请移除后重新添加"));
+                    }
+                    unique_file(&assets, &image_stem(&photo.source), &ext, "", false, &bytes)
+                })()
+                .map_err(|error| {
+                    let name = photo
+                        .source
+                        .file_name()
+                        .unwrap_or_default()
+                        .to_string_lossy();
+                    AppError::new(error.code, format!("{name}：{error}"))
+                })?;
+                yaml.push_str(&format!(
+                    "  - {}\n",
+                    yaml_string(&image_url(&public_assets, &target))
+                ));
+                created.push((target, &photo.revision));
+            }
+        }
+        let raw = format!("---\n{yaml}---\n{}", moment_markdown(body));
+        let target = unique_file(&dir, &stem, "md", "", true, raw.as_bytes())?;
+        relative(root, &target)
+    })();
+    result.map_err(|error| {
+        let mut remaining = Vec::new();
+        for (path, revision) in created.into_iter().rev() {
+            let Ok(name) = relative(root, &path) else {
+                continue;
+            };
+            if confined(root, &name).is_ok()
+                && file_revision(&path).is_ok_and(|current| &current == revision)
+                && fs::remove_file(&path).is_err()
+            {
+                remaining.push(name);
+            }
+        }
+        if remaining.is_empty() {
+            error
+        } else {
+            AppError::new(
+                error.code,
+                format!("{error}。未能清理 {}", remaining.join("、")),
+            )
+        }
+    })
+}
+
+fn moment_markdown(body: &str) -> String {
+    if body.trim().is_empty() {
+        return String::new();
+    }
+    let body = body.replace("\r\n", "\n").replace('\r', "\n");
+    let mut result = String::from("\n");
+    // The site compiles .md as MDX. Keep the composer's input as text and mark single line breaks.
+    let mut lines = body.split_terminator('\n').peekable();
+    while let Some(line) = lines.next() {
+        let starts_esm = line
+            .strip_prefix("import")
+            .or_else(|| line.strip_prefix("export"))
+            .is_some_and(|rest| rest.starts_with([' ', '\t']));
+        let mut leading = true;
+        for (offset, ch) in line.char_indices() {
+            if leading && matches!(ch, ' ' | '\t')
+                || matches!(
+                    ch,
+                    '&' | '<'
+                        | '>'
+                        | '{'
+                        | '}'
+                        | '['
+                        | ']'
+                        | '*'
+                        | '_'
+                        | '`'
+                        | '\\'
+                        | '~'
+                        | '$'
+                        | '|'
+                        | ':'
+                        | '#'
+                )
+                || leading && matches!(ch, '+' | '-' | '=')
+                || offset == 0 && starts_esm
+                || matches!(ch, '.' | ')')
+                    && offset != 0
+                    && line[..offset]
+                        .trim_start()
+                        .bytes()
+                        .all(|byte| byte.is_ascii_digit())
+            {
+                result.push_str(&format!("&#{};", ch as u32));
+            } else {
+                result.push(ch);
+            }
+            leading &= ch.is_whitespace();
+        }
+        if !line.trim().is_empty() && lines.peek().is_some_and(|next| !next.trim().is_empty()) {
+            result.push_str("  ");
+        }
+        result.push('\n');
+    }
+    result
 }

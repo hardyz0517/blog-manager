@@ -1,10 +1,25 @@
 import { isMap, parseDocument } from 'yaml'
 
-export function updateYaml(source: string, fields: Record<string, string | boolean>) {
+function parseFrontMatter(source: string) {
   const doc = parseDocument(source)
   if (doc.errors.length) throw new Error(doc.errors[0].message)
+  if (doc.contents !== null && !isMap(doc.contents)) throw new Error('Front Matter 必须是 YAML 映射')
+  return doc
+}
+
+export function readMetadataFields(source: string) {
+  const doc = parseFrontMatter(source)
+  return {
+    title: String(doc.get('title') ?? ''),
+    description: String(doc.get('description') ?? ''),
+    date: String(doc.get('date') ?? ''),
+    draft: doc.get('draft') === true,
+  }
+}
+
+export function updateYaml(source: string, fields: Record<string, string | boolean>) {
+  const doc = parseFrontMatter(source)
   if (doc.contents === null) doc.set('title', null)
-  if (!isMap(doc.contents)) throw new Error('Front Matter 必须是 YAML 映射')
   for (const [key, value] of Object.entries(fields)) {
     if (value === '' || value === false) doc.delete(key)
     else doc.set(key, value)

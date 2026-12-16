@@ -1266,8 +1266,8 @@ fn numstat(raw: &[u8]) -> BTreeMap<String, Stats> {
     result
 }
 
-pub fn image(bytes: Vec<u8>) -> Option<String> {
-    let kind = if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+pub(crate) fn image_type(bytes: &[u8]) -> Option<&'static str> {
+    Some(if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
         "png"
     } else if bytes.starts_with(b"\xff\xd8\xff") {
         "jpeg"
@@ -1281,7 +1281,11 @@ pub fn image(bytes: Vec<u8>) -> Option<String> {
         "x-icon"
     } else {
         return None;
-    };
+    })
+}
+
+pub fn image(bytes: Vec<u8>) -> Option<String> {
+    let kind = image_type(&bytes)?;
     Some(format!(
         "data:image/{kind};base64,{}",
         STANDARD.encode(bytes)

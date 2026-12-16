@@ -51,8 +51,12 @@ export type Catalog = {
   defaultTags: Record<string, string[]>; date: string; recentCategory: string | null; extension: string;
 }
 export type NewContent = { kind: Kind; category: string; title: string; description: string; stem: string; date: string; authors: string[]; tags: string[]; draft: boolean; body: string }
+export type DocumentPathPreview = { stem: string; path: string }
 export type Metadata = { yaml: string; revision: string }
-export type ImportedImage = { path: string; publicUrl: string; markdown: string; preview: string | null }
+export type MomentPhoto = { source: string; revision: string }
+const imageMimeTypes = { png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', gif: 'image/gif',
+  webp: 'image/webp', bmp: 'image/bmp', ico: 'image/x-icon' }
+export const imagePickerFilter = { name: '图片', extensions: Object.keys(imageMimeTypes) }
 
 export type Tool = { name: string; path: string | null; version: string | null; error: string | null }
 export type Progress = { job: string; stage: string; received: number; total: number | null; detail: string }
@@ -76,6 +80,15 @@ export function request<T>(action: string, params: Record<string, unknown> = {})
 
 export function repository<T>(root: string, action: string, params: Record<string, unknown> = {}): Promise<T> {
   return request<T>('repository', { root, operation: { action, ...params } })
+}
+
+export async function readMomentPhoto(source: string) {
+  const payload = await invoke<ArrayBuffer | number[]>('moment_photo_preview', { source })
+  const data = Array.isArray(payload) ? Uint8Array.from(payload) : new Uint8Array(payload)
+  // The binary response starts with a 64-byte ASCII SHA-256 digest, followed by the original image.
+  const revision = new TextDecoder().decode(data.subarray(0, 64))
+  const extension = source.split('.').at(-1)?.toLowerCase() as keyof typeof imageMimeTypes
+  return { revision, image: new Blob([data.subarray(64)], { type: imageMimeTypes[extension] }) }
 }
 
 export function onProgress(callback: (progress: Progress) => void) {
